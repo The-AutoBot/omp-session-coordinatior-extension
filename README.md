@@ -95,6 +95,14 @@ Managed runtimes supply the nonsecret `OMP_SESSION_BUS_DASHBOARD_URL` alongside 
 Protocol-1 registration retains input revision and pending-tool-approval state for ordinary session/Sentinel security. Interactive input and visible user-attributed native `collab-prompt` messages share one synchronous revision counter. Manager identity alone never establishes broker authority; the private exact-session binding proof remains required. Source support is separate from installation and actual native qualification.
 
 
+## Notification capacity rejection (source candidate)
+
+The broker returns the correlated `error` code `notification_capacity` only when a new card was not stored. Existing unread cards remain intact; a duplicate stored ID still receives `notification_accepted`. Updated clients retain the rejected original intent in memory, keep the connection alive, and fence that ID across reconnects without automatic retry. Unknown transport failures retain the existing idempotent same-ID reconnect behavior; older brokers/clients retain their existing fail-closed rejection behavior.
+
+In the current interactive native session, `/session-bus` lists capacity-rejected IDs. After explicitly freeing inbox capacity, use `/session-bus retry-notification <ID>` to submit that one retained original payload once. Submission is not acknowledgement. Other sessions, RPC/noninteractive contexts, unknown IDs and disconnected clients cannot release that fence. The client API exposes `getTerminalNotificationRejection`, `getRejectedTerminalNotificationIds` and `retryRejectedTerminalNotification`; repeating `sendTerminalNotification` for a rejected ID also requires an unchanged payload. IDs/payloads are not added to diagnostics.
+
+Retained retry intent is session-process memory, not a durable local outbox: shutdown, session replacement and exit retain their existing cancellation semantics. This source contract is not installation, broker/client build qualification, publication or activation in already-running native sessions; those require separate evidence and a user-directed full restart/resume, never automatic restart.
+
 ## Compatibility and proof limits
 
 Development types remain pinned to `@oh-my-pi/pi-coding-agent` 18.3.0; that is not a universal minimum-version claim. Managed native Sentinel was qualified with standard OMP 18.13.1, its public TUI/command/agent hooks, real collaboration host, persisted native journal and configured-model human/review turns. Newer public optional agent identity is inspected structurally. Native journal validation recognizes a legacy first header or the exact native 256-byte title slot immediately followed by its real matching header. RPC/rpc-ui are not substitutes for a normal collaboration-hosting TUI. Standard compiled OMP uses its own executable for registry discovery; nonstandard runners require an explicit real native executable.

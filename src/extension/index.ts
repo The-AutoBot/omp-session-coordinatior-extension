@@ -8,6 +8,7 @@ import { deriveEnrolledRoomWebLink, discoverLocalCollabRoom, RegistryCommandErro
 
 import {
 	AUTOMATIC_COLLAB_ERROR_CODES,
+	NOTIFICATION_CAPACITY_ERROR_CODE,
 	type AgentMessage,
 	type AutomaticCollabDiagnostic,
 	type NotificationOutcome,
@@ -684,6 +685,7 @@ class SessionBusRuntime {
 		const status = this.client.getStatus();
 		const automatic = this.getAutomaticCollabStatus();
 		const automaticSummary = `Automatic collaboration: host ${automatic.hostState}, room ${automatic.publicationState}.`;
+		const rejected = this.client.getRejectedTerminalNotificationIds();
 		return [
 			`Session bus: ${status.state}.`,
 			`Role: ${status.role}${status.activeCoordinator ? " (active coordinator)" : ""}.`,
@@ -694,7 +696,16 @@ class SessionBusRuntime {
 				: [`Last automatic-collaboration error: ${automatic.lastErrorCode} (${automatic.lastErrorKind ?? "unknown"}).`]),
 			`Inbox: ${status.inboxSize}.`,
 			`Steer reception: ${status.allowSteer ? "enabled" : "disabled"}.`,
+			...(rejected.length === 0 ? [] : [
+				`Notifications not stored (${NOTIFICATION_CAPACITY_ERROR_CODE}): ${rejected.join(", ")}.`,
+				"After freeing inbox capacity, explicitly retry one with /session-bus retry-notification <ID>; no automatic retry.",
+			]),
 		].join(" ");
+	}
+
+	public retryRejectedNotification(notificationId: string, ctx: ExtensionContext): boolean {
+		if (!this.acceptsLifecycle(ctx) || !isRootInteractive(ctx)) return false;
+		return this.client?.retryRejectedTerminalNotification(notificationId) ?? false;
 	}
 
 	public getStatusDetails(): Record<string, unknown> {
@@ -1131,6 +1142,9 @@ class SessionBusRuntime {
 		const previousDiagnostic = this.lastSessionBusConnectionDiagnostic;
 		const errorCode = safeSessionBusErrorCode(status.lastErrorCode);
 		this.lastSessionBusConnectionDiagnostic = { failureClass, state: status.state, errorCode };
+		if (errorCode === NOTIFICATION_CAPACITY_ERROR_CODE && previousDiagnostic?.errorCode !== errorCode && isRootInteractive(ctx)) {
+			ctx.ui.notify("Terminal notification not stored (notification_capacity). Existing unread cards are safe. Use /session-bus to inspect and explicitly retry after freeing capacity.", "warning");
+		}
 		if (failureClass !== undefined) {
 			if (previousDiagnostic?.failureClass !== failureClass || previousDiagnostic.errorCode !== errorCode) {
 				this.logSessionBusConnection("warn", "session_bus_connection_failed", status, failureClass);
@@ -1395,8 +1409,20 @@ export default function sessionBusExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.registerCommand("session-bus", {
-		description: "Show session-bus connection status and role.",
-		handler: async (_args, ctx) => {
+		description: "Show bus status, or explicitly retry one capacity-rejected notification: retry-notification <ID>.",
+		handler: async (args, ctx) => {
+			const words = args.trim().split(/\s+/);
+			if (args.trim()) {
+				if (words.length !== 2 || words[0] !== "retry-notification") {
+					ctx.ui.notify("Usage: /session-bus [retry-notification <ID>]", "warning");
+					return;
+				}
+				const submitted = runtime.retryRejectedNotification(words[1]!, ctx);
+				ctx.ui.notify(submitted
+					? "Original notification retry submitted; this is not an acknowledgement. Use /session-bus to inspect any rejection."
+					: "No retry submitted: connect the current interactive session and select a retained capacity-rejected ID from /session-bus.", submitted ? "info" : "warning");
+				return;
+			}
 			ctx.ui.notify(runtime.statusText(), "info");
 		},
 	});

@@ -1,4 +1,5 @@
 import { createMachineHandshakeHeaders } from "../shared/machine-auth";
+import { NOTIFICATION_CAPACITY_ERROR_CODE } from "../shared/protocol";
 
 import {
 	automaticCollabDiagnosticSchema,
@@ -44,6 +45,7 @@ const SAFE_BUS_ERROR_CODES: Readonly<Record<string, true>> = {
 	registration_timeout: true, internal_error: true, authentication_failed: true, coordinator_required: true,
 	sender_mismatch: true, participant_cannot_send_steer: true, message_expired: true, message_ttl_too_long: true,
 	duplicate_message: true, pending_limit_reached: true, notification_rate_limited: true, notification_not_found: true,
+	notification_capacity: true, "notification-payload-mismatch": true,
 	participant_not_authorized: true, unknown_recipient: true,
 };
 
@@ -163,6 +165,7 @@ type PendingTerminalNotification = {
   readonly context: TerminalNotificationContext | undefined;
   readonly kind: NotificationKind;
   sending: boolean;
+  capacityRejected: boolean;
 };
 
 type HeaderCapableWebSocketConstructor = typeof WebSocket & {
@@ -467,13 +470,45 @@ export class SessionBusClient<TTimer> {
     context: TerminalNotificationContext | undefined = undefined,
   ): void {
     const normalizedNotificationId = notificationId.toLowerCase();
-    if (this.terminalNotifications.has(normalizedNotificationId)) return;
+    const existing = this.terminalNotifications.get(normalizedNotificationId);
+    if (existing !== undefined) {
+      if (!existing.capacityRejected) return;
+      // Only an explicit same-ID, same-payload call releases definitive rejection.
+      const payload = (value: TerminalNotificationContext | undefined) =>
+        JSON.stringify(value === undefined ? null : Object.entries(value).sort(([a], [b]) => a.localeCompare(b)));
+      if (existing.kind !== kind || payload(existing.context) !== payload(context)) {
+        throw new SessionBusError("notification-payload-mismatch");
+      }
+      this.retryRejectedTerminalNotification(normalizedNotificationId);
+      return;
+    }
     this.terminalNotifications.set(normalizedNotificationId, {
       context: context === undefined ? undefined : { ...context },
       kind,
       sending: false,
+      capacityRejected: false,
     });
     this.flushTerminalNotifications();
+  }
+
+  /** Undefined means no retained capacity rejection, not proof of acknowledgement. */
+  public getTerminalNotificationRejection(notificationId: string): typeof NOTIFICATION_CAPACITY_ERROR_CODE | undefined {
+    return this.terminalNotifications.get(notificationId.toLowerCase())?.capacityRejected
+      ? NOTIFICATION_CAPACITY_ERROR_CODE : undefined;
+  }
+
+  /** Local recovery inventory only; never include these IDs in diagnostics. */
+  public getRejectedTerminalNotificationIds(): string[] {
+    return [...this.terminalNotifications].filter(([, item]) => item.capacityRejected).map(([id]) => id);
+  }
+
+  /** Explicit recovery sends the retained original intent once, only while connected. */
+  public retryRejectedTerminalNotification(notificationId: string): boolean {
+    const notification = this.terminalNotifications.get(notificationId.toLowerCase());
+    if (!this.registered || notification?.capacityRejected !== true) return false;
+    notification.capacityRejected = false;
+    this.flushTerminalNotifications();
+    return true;
   }
 
 	public async listNotifications(readState: NotificationReadState, limit: number): Promise<NotificationRecord[]> {
@@ -945,7 +980,7 @@ export class SessionBusClient<TTimer> {
 	private flushTerminalNotifications(): void {
 		if (!this.registered) return;
 		for (const [notificationId, notification] of this.terminalNotifications) {
-			if (notification.sending) continue;
+			if (notification.sending || notification.capacityRejected) continue;
 			notification.sending = true;
 			void this.publishTerminalNotification(notificationId, notification);
 		}
@@ -982,6 +1017,11 @@ export class SessionBusClient<TTimer> {
 				return;
 			}
 			notification.sending = false;
+			if (error instanceof SessionBusError && error.code === NOTIFICATION_CAPACITY_ERROR_CODE) {
+				notification.capacityRejected = true;
+				this.notifyStatusChange();
+				return;
+			}
 			if (!this.stopped) this.closeCurrentSocket();
 		}
 	}

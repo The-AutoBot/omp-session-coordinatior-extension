@@ -344,6 +344,9 @@ export const clientFrameSchema = z.discriminatedUnion("type", [
     .strict(),
 ]);
 
+/** Definitive non-admission; never an ACK or a transport failure. No payload metadata. */
+export const NOTIFICATION_CAPACITY_ERROR_CODE = "notification_capacity" as const;
+
 export const serverFrameSchema = z.discriminatedUnion("type", [
   managerResultFrameSchema,
   sentinelCorrectionRequestSchema,
