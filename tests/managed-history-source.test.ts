@@ -1,0 +1,212 @@
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
+import { createServer, connect } from "node:net";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import * as childProcess from "node:child_process";
+import { establishWindowsPrivatePath } from "../src/extension/managed-windows-security";
+import type { ExtensionContext, SessionEntry } from "@oh-my-pi/pi-coding-agent";
+import { ManagedHistorySource, managedNativeRelay } from "../src/extension/managed-history-source";
+import type { RegistryRoom } from "../src/extension/collab-registry";
+import type { ManagedSourcePointer, ManagedSourceReply } from "../src/shared/managed-history";
+import { fingerprintInput } from "../src/shared/collab-input-receipts";
+import type { NativeVoiceBinding } from "../src/shared/protocol";
+import { managedRoomGeneration } from "../src/shared/managed-history";
+
+const execute = promisify(execFile);
+const cleanup: (() => Promise<void>)[] = [];
+afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); });
+async function fixture() {
+  const temporary = await mkdtemp(join(tmpdir(), "managed-source-owned-"));
+  cleanup.push(() => rm(temporary, { recursive: true, force: true }));
+  // A canonical state root may exceed AF_UNIX sun_path; IPC must still use the private short directory.
+  const root = process.platform === "win32" ? temporary : join(temporary, "long-private-state-root-".repeat(6));
+  if (root !== temporary) await mkdir(root, { mode: 0o700 });
+  if (process.platform === "win32") establishWindowsPrivatePath(root, true);
+  const directory = join(root, "managed-history");
+  await mkdir(directory, { mode: 0o700 });
+  const listener = createServer(socket => socket.destroy());
+  const listening = Promise.withResolvers<void>();
+  listener.listen(0, "127.0.0.1", listening.resolve);
+  await listening.promise;
+  cleanup.push(async () => { listener.close(); });
+  const address = listener.address();
+  if (!address || typeof address === "string") throw new Error("fixture-address");
+  const relayOrigin = `ws://127.0.0.1:${address.port}`;
+  const runtime = { version: 1, pcId: "fixture-pc", pid: process.pid, instanceId: "runtime-one", relayOrigin };
+  await writeFile(join(directory, "runtime.json"), JSON.stringify(runtime), { mode: 0o600 });
+  const nativeLink = `https://collab.example.test/#${relayOrigin}/r/fixture-room.${Buffer.alloc(48, 1).toString("base64url")}`;
+  let branch = Array.from({ length: 250 }, (_, i) => ({ id: `entry-${i}`, parentId: i ? `entry-${i - 1}` : null,
+    timestamp: "2026-01-01T00:00:00.000Z", type: "custom_message", customType: "fixture", content: `body-${i}`, details: {} })) as SessionEntry[];
+  let room: RegistryRoom | null = { host: { instanceId: "host-one", generation: 1, sessionId: "session-one", connected: true, access: "control", inputRequired: false }, url: nativeLink };
+  let confirm = async (_title: string, _message: string): Promise<boolean> => false;
+  const ctx = { mode: "tui", hasUI: true, ui: {
+    confirm: (title: string, message: string) => confirm(title, message),
+    select: () => { throw Error("Pairing must not use a collab-forwarded selector"); } },
+    sessionManager: { getSessionId: () => "session-one", getBranch: () => branch,
+      getEntries: () => { throw new Error("Off-branch catalogue must not be read"); },
+      getEntry: (id: string) => branch.find(entry => entry.id === id) } } as unknown as ExtensionContext;
+  let binding: { pcId: string; sessionId: string; instanceId: string; generation: number; ctx: ExtensionContext } | null = { pcId: "fixture-pc", sessionId: "session-one", instanceId: "extension-one", generation: 1, ctx };
+  const source = new ManagedHistorySource({ root, binding: () => binding, discover: async () => room });
+  cleanup.push(async () => { source.close(); });
+  expect(await source.start(nativeLink)).toBe(true);
+  const pointer = JSON.parse(await readFile(join(directory, "sources", "extension-one.json"), "utf8")) as ManagedSourcePointer;
+  async function request(operation: object, token = pointer.token): Promise<ManagedSourceReply | null> {
+    const result = Promise.withResolvers<ManagedSourceReply | null>();
+    const socket = connect({ path: pointer.endpoint, signal: AbortSignal.timeout(30_000) });
+    let text = "";
+    socket.on("connect", () => socket.write(JSON.stringify({ version: 1, token, requestId: "request-one", operation }) + "\n"));
+    socket.on("data", chunk => { text += chunk.toString(); });
+    socket.on("error", result.reject);
+    socket.on("end", () => result.resolve(text ? JSON.parse(text).result : null));
+    return result.promise;
+  }
+  return { source, pointer, request, runtime, directory, root, nativeLink,
+    get branch() { return branch; }, set branch(value: SessionEntry[]) { branch = value; },
+    get room() { return room; }, set room(value: RegistryRoom | null) { room = value; },
+    set confirm(value: typeof confirm) { confirm = value; },
+    detach() { binding = null; } };
+}
+
+describe("private managed canonical history source", () => {
+  it("recognizes local native links without broadening the legacy public parser", () => {
+    const secret = Buffer.alloc(48, 1).toString("base64url");
+    expect(managedNativeRelay(`https://example.test/#ws://127.0.0.1:4567/r/fixture-room.${secret}`)).toBe("ws://127.0.0.1:4567");
+    expect(managedNativeRelay(`https://example.test/#wss://public.test/r/fixture-room.${secret}`)).toBeNull();
+    expect(managedNativeRelay(`https://example.test/#ws://10.0.0.1:4567/r/fixture-room.${secret}`)).toBeNull();
+    expect(managedNativeRelay("https://example.test/#ws://127.0.0.1:4567/r/fixture-room")).toBeNull();
+  });
+  it("serves latest100 then exclusive before100 from the branch through authenticated JSONL IPC", async () => {
+    const f = await fixture();
+    const latest = (await f.request({ op: "branch" }))!;
+    expect(latest, "Authenticated IPC must return a canonical page").not.toBeNull();
+    expect(latest.ok).toBe(true);
+    expect(await f.request({ op: "branch" })).toEqual(latest);
+    expect(latest.entries?.map(entry => entry && typeof entry === "object" && "id" in entry ? entry.id : null)).toEqual(f.branch.slice(150).map(entry => entry.id));
+    const before = (await f.request({ op: "branch", before: latest.previous }))!;
+    expect(before.entries?.map(entry => entry && typeof entry === "object" && "id" in entry ? entry.id : null)).toEqual(f.branch.slice(50, 150).map(entry => entry.id));
+    expect(await f.request({ op: "branch", before: latest.previous })).toEqual(before);
+    expect(before.binding?.nativeLink).toBe(f.room!.url!);
+    expect(await f.request({ op: "binding" }, "x".repeat(43))).toBeNull();
+  }, 120_000);
+  it("preserves cursors for appends but invalidates same-ID rewrites and branch switches", async () => {
+    const f = await fixture();
+    const latest = await f.source.handle({ op: "branch" });
+    f.branch = [...f.branch, { ...f.branch[249]!, id: "entry-250" }];
+    expect((await f.source.handle({ op: "branch", before: latest.previous! })).ok).toBe(true);
+    f.branch = f.branch.map((entry, index) => index === 20 ? { ...entry, timestamp: "2026-02-01T00:00:00.000Z" } : entry);
+    expect((await f.source.handle({ op: "branch", before: latest.previous! })).code).toBe("invalidated");
+    const current = await f.source.handle({ op: "branch" });
+    f.branch = f.branch.slice(0, 90);
+    expect((await f.source.handle({ op: "branch", before: current.previous! })).code).toBe("invalidated");
+  }, 120_000);
+  it("defers large originals, bounds JSON bytes and resumes at UTF8 boundaries; rewrites invalidate refs", async () => {
+    const f = await fixture();
+    f.branch = [{ ...f.branch[0]!, content: "界🙂".repeat(20_000) } as SessionEntry];
+    const page = await f.source.handle({ op: "branch" });
+    expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThan(256 * 1024);
+    const ref = page.deferred![0]!.ref;
+    let text = ""; let offset = 0;
+    do {
+      const body = await f.source.handle({ op: "body", entryId: ref, offset, limit: 32768 });
+      expect(body.ok).toBe(true); expect(body.text).not.toContain("�");
+      expect(Buffer.byteLength(body.text!)).toBeLessThanOrEqual(32768);
+      text += body.text; if (body.next === null) break; offset = body.next!;
+    } while (true);
+    expect(JSON.parse(text)).toEqual(f.branch[0]);
+    f.branch = [{ ...f.branch[0]!, timestamp: "changed" }];
+    expect((await f.source.handle({ op: "body", entryId: ref, offset: 0 })).code).toBe("invalidated");
+  }, 120_000);
+  it("requires the exact original collab-prompt sender and digest, never a clipped echo", async () => {
+    const f = await fixture();
+    const content = "prefix".repeat(20_000) + "original tail";
+    f.branch = [{ ...f.branch[0]!, type: "custom_message", customType: "collab-prompt", content, details: { from: "Device A" } } as SessionEntry];
+    const operation = { op: "verify-input" as const, entryId: "entry-0", senderName: "Device A", contentDigest: await fingerprintInput([{ type: "text", text: content }]) };
+    expect((await f.source.handle(operation)).matched).toBe(true);
+    expect((await f.source.handle({ ...operation, senderName: "Device B" })).matched).toBe(false);
+    expect((await f.source.handle({ ...operation, contentDigest: await fingerprintInput([{ type: "text", text: content.slice(0, 4096) }]) })).matched).toBe(false);
+  }, 120_000);
+  it("uses only native owner confirmation; cancellation, host rotation and session switch deny", async () => {
+    const f = await fixture();
+    const operation = { op: "confirm-device" as const, fingerprint: "1234 5678 9abc def0", deviceId: "browser-one", canWrite: true };
+    expect((await f.source.handle(operation)).accepted).toBe(false);
+    f.confirm = async (title, message) => {
+      expect(title).toBe("Pair managed history device?");
+      expect(message).toContain(`Device: ${operation.deviceId}`);
+      expect(message).toContain(`Fingerprint: ${operation.fingerprint}`);
+      expect(message).toContain("Rights: read and control");
+      return false;
+    };
+    expect((await f.source.handle(operation)).accepted).toBe(false);
+    f.confirm = async () => true;
+    expect((await f.source.handle(operation)).accepted).toBe(true);
+    f.confirm = async (_title, message) => {
+      expect(message).toContain("Rights: read only");
+      return true;
+    };
+    expect((await f.source.handle({ ...operation, canWrite: false })).accepted).toBe(true);
+    f.confirm = async () => { f.room = { ...f.room!, host: { ...f.room!.host, generation: 2 } }; return true; };
+    expect((await f.source.handle(operation)).accepted).toBe(false);
+    f.confirm = async () => { f.detach(); return true; };
+    expect((await f.source.handle(operation)).accepted).toBe(false);
+  }, 120_000);
+  it("rejects runtime rendezvous replacement and foreign/stale native hosts", async () => {
+    const f = await fixture();
+    const page = await f.source.handle({ op: "branch" });
+    f.room = { ...f.room!, host: { ...f.room!.host, generation: 2 } };
+    expect((await f.source.handle({ op: "branch", before: page.previous! })).code).toBe("invalidated");
+    await writeFile(join(f.directory, "runtime.json"), JSON.stringify({ ...f.runtime, instanceId: "replacement" }), { mode: 0o600 });
+    expect((await f.source.handle({ op: "binding" })).ok).toBe(false);
+  }, 120_000);
+  it("persists hashed voice authorization before reply and binds it to exact native host, device and publication", async () => {
+    const f = await fixture();
+    const binding = { pcId: "fixture-pc", sessionId: "session-one", publicationId: "publication-one", authorityId: "authority-one", keyEpoch: "epoch-one" };
+    const voiceId = randomUUID();
+    const principal = "a".repeat(64);
+    const deadline = new Date(Date.now() + 45_000).toISOString();
+    const result = (await f.request({ op: "voice-authorize", binding, deviceId: "device-one", voiceId, principal, deadline }))!;
+    expect(result.ok).toBe(true);
+    const authorization = result.voiceAuthorization!;
+    expect(authorization.voiceId).toBe(voiceId);
+    const disk = await readFile(join(f.directory, "voice-authorizations", "extension-one.json"), "utf8");
+    expect(disk).not.toContain(authorization.token);
+    expect(disk).toContain(createHash("sha256").update(authorization.token).digest("hex"));
+    const claim: NativeVoiceBinding = { voiceId, bindingGeneration: randomUUID(), pcId: binding.pcId, sessionId: binding.sessionId,
+      roomDigest: await managedRoomGeneration(binding), ownerKey: principal, deadline: Date.parse(deadline),
+      managed: { binding, deviceId: "device-one", principal, token: authorization.token, expiresAt: authorization.expiresAt } };
+    expect(await f.source.verifyVoiceAuthorization(claim)).toBe(true);
+    expect(f.source.isVoiceAuthorizationCurrent({ ...claim, voiceId: randomUUID() })).toBe(false);
+    expect(f.source.isVoiceAuthorizationCurrent({ ...claim, bindingGeneration: randomUUID() })).toBe(false);
+    expect(f.source.isVoiceAuthorizationCurrent({ ...claim, managed: { ...claim.managed!, deviceId: "device-two" } })).toBe(false);
+    expect(f.source.isVoiceAuthorizationCurrent({ ...claim, managed: { ...claim.managed!, principal: "b".repeat(64) } })).toBe(false);
+    expect(f.source.isVoiceAuthorizationCurrent({ ...claim, managed: { ...claim.managed!, binding: { ...binding, authorityId: "replacement" } } })).toBe(false);
+    expect(f.source.isVoiceAuthorizationCurrent({ ...claim, deadline: Date.parse(deadline) + 1 })).toBe(false);
+    f.room = { ...f.room!, host: { ...f.room!.host, generation: 2 } };
+    expect(await f.source.verifyVoiceAuthorization(claim)).toBe(false);
+    f.source.close();
+    expect(f.source.isVoiceAuthorizationCurrent(claim)).toBe(false);
+  }, 120_000);
+  it.skipIf(process.platform !== "win32")("revalidates real Windows ACLs and listener on repeated watchdog/IPC without child probes", async () => {
+    const f = await fixture();
+    const exec = spyOn(childProcess, "execFile");
+    const spawn = spyOn(childProcess, "spawn");
+    const started = performance.now();
+    try {
+      for (let index = 0; index < 12; index++) {
+        expect(await f.source.start(f.nativeLink)).toBe(true);
+        expect((await f.request({ op: "binding" }))!.ok).toBe(true);
+      }
+      expect(exec).not.toHaveBeenCalled();
+      expect(spawn).not.toHaveBeenCalled();
+      expect(performance.now() - started).toBeLessThan(4000);
+    } finally { exec.mockRestore(); spawn.mockRestore(); }
+    // DACL drift does not update file contents/mtime: it must be detected immediately.
+    const runtimeFile = join(f.directory, "runtime.json");
+    await execute("icacls.exe", [runtimeFile, "/grant", "*S-1-1-0:R"]);
+    expect((await f.request({ op: "binding" }))!.ok).toBe(false);
+    expect(await f.source.start(f.nativeLink)).toBe(false);
+  }, 30_000);
+});

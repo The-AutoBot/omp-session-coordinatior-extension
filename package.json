@@ -1,6 +1,6 @@
 {
   "name": "@autobot/omp-session-coordinator-extension",
-  "version": "0.12.4",
+  "version": "0.13.0",
   "private": true,
   "description": "Native OMP extension for an authenticated per-PC session coordinator bus.",
   "repository": {
@@ -20,6 +20,7 @@
     "./device-enrollment": "./src/extension/device-enrollment.ts",
     "./session-bus-client": "./src/extension/session-bus-client.ts",
     "./native-input-receipt": "./src/extension/native-input-receipt.ts",
+    "./managed-history-source": "./src/extension/managed-history-source.ts",
     "./native-voice": "./src/extension/native-voice.ts",
     "./collab-registry": "./src/extension/collab-registry.ts"
   },

@@ -2,6 +2,14 @@
 
 Standalone native OMP client extension extracted from the session coordinator server. Source TypeScript is the entrypoint; no build artifact, server checkout, OMP patch, or npm publication is required. The package remains `private: true`; that prevents npm publication, not direct GitHub installation.
 
+## Managed paginated history (0.13.0)
+
+With PC Runtime 1.8.0 explicitly enabled and the native default profile using its loopback relay, the browser requests the latest 100 branch entries, earlier pages on demand, large bodies separately and subagent transcripts only when opened. The native full snapshot stays on the PC; encrypted immutable blocks resume through the broker cache without treating cached presentation as permission to send. This requires the matching coordinator release and an owner-approved browser-device pairing.
+
+Pairing uses the native terminal's local confirmation, displaying the browser fingerprint and requested read/control rights. In qualified OMP 18.22.1, an existing collaboration control guest cannot answer that confirmation. This is a local-terminal boundary, not human-identity attestation or protection against other trusted extensions or same-user desktop automation.
+
+Windows source IPC checks the actual private DACL, process lifetime and loopback listener through Win32 APIs on each access; it does not cache authorization by path, timestamp or TTL. Installation leaves existing native processes on their loaded code. Enablement applies to new processes or a user-directed full restart/resume, never `/reload` or an automatic user-session restart.
+
 ## Dedicated Sentinel corrections (0.10.1)
 
 Authenticated broker requests use `sentinel_correction_request` / `sentinel_correction_cancel`; native registration advertises `sentinelCorrectionAvailable` only for the current root interactive binding. General steering remains opt-in and unchanged. Corrections retain their supplied text/authority/agent attribution; they are never converted into user-authored instructions.

@@ -5,6 +5,7 @@ import {
 
 import { z } from "zod";
 import { inputReceiptRequestSchema, inputReceiptResultSchema } from "./collab-input-receipts";
+import { managedBindingSchema } from "./managed-history";
 import {
   inspectClientRequestSchema, inspectClientResultSchema, inspectCancelSchema,
   inspectHostRequestSchema, inspectResponseSchema,
@@ -224,6 +225,14 @@ export const terminalNotificationFrameSchema = z
 
 // Private server-to-server voice lane; deliberately separate from the ordinary
 // agent-message bus and the public collaboration protocol.
+export const managedVoiceHandoverSchema = z.object({
+  binding: managedBindingSchema,
+  deviceId: z.string().min(1).max(128).regex(/^[A-Za-z0-9_-]+$/),
+  principal: z.string().regex(/^[a-f0-9]{64}$/),
+  token: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
+  expiresAt: z.string().datetime(),
+}).strict();
+export type ManagedVoiceHandover = z.infer<typeof managedVoiceHandoverSchema>;
 export const nativeVoiceBindingSchema = z.object({
   voiceId: z.string().uuid(),
   pcId: pcIdSchema,
@@ -232,6 +241,7 @@ export const nativeVoiceBindingSchema = z.object({
   bindingGeneration: z.string().uuid(),
   ownerKey: z.string().regex(/^[a-f0-9]{64}$/),
   deadline: z.number().int().safe(),
+  managed: managedVoiceHandoverSchema.optional(),
 }).strict();
 export const voiceDelegationIdSchema = z.string().min(1).max(200).regex(/^[\w-]+$/);
 const voiceCommandBaseSchema = z.object({
@@ -243,7 +253,7 @@ export const voiceControlFrameSchema = z.discriminatedUnion("type", [
   voiceCommandBaseSchema.extend({ type: z.literal("delegate"), requestId: z.string().uuid(),
     delegationId: voiceDelegationIdSchema, delegationGeneration: z.number().int().min(1).max(1_000_000),
     text: z.string().trim().min(1).max(16_384) }),
-  voiceCommandBaseSchema.extend({ type: z.literal("renew"), requestId: z.string().uuid(), deadline: z.number().int().safe() }),
+  voiceCommandBaseSchema.extend({ type: z.literal("renew"), requestId: z.string().uuid(), deadline: z.number().int().safe(), managed: managedVoiceHandoverSchema.optional() }),
   voiceCommandBaseSchema.extend({ type: z.literal("close"), requestId: z.string().uuid() }),
 ]);
 export const voiceHostCommandSchema = z.discriminatedUnion("type", [
@@ -251,12 +261,13 @@ export const voiceHostCommandSchema = z.discriminatedUnion("type", [
   voiceCommandBaseSchema.extend({ type: z.literal("voice_delegate"),
     delegationId: voiceDelegationIdSchema, delegationGeneration: z.number().int().min(1).max(1_000_000),
     text: z.string().trim().min(1).max(16_384) }),
-  voiceCommandBaseSchema.extend({ type: z.literal("voice_renew"), deadline: z.number().int().safe() }),
+  voiceCommandBaseSchema.extend({ type: z.literal("voice_renew"), deadline: z.number().int().safe(), managed: managedVoiceHandoverSchema.optional() }),
   voiceCommandBaseSchema.extend({ type: z.literal("voice_close") }),
 ]);
 export const voiceHostEventSchema = voiceCommandBaseSchema.extend({
   type: z.literal("voice_event"),
   event: z.enum(["bound", "observed", "commentary", "final", "unavailable", "closed"]),
+  authorizationDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   delegationId: voiceDelegationIdSchema.optional(),
   delegationGeneration: z.number().int().min(1).max(1_000_000).optional(),
   text: z.string().min(1).max(32_768).optional(),

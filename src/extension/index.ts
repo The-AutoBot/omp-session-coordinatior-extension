@@ -28,6 +28,7 @@ import {
 } from "./session-bus-client";
 import { NativeHostVoice, type NativeVoiceAgentEnd, type NativeVoiceMessage } from "./native-voice";
 import { NativeInputReceipt } from "./native-input-receipt";
+import { ManagedHistorySource, managedNativeRelay } from "./managed-history-source";
 import { dashboardUrl, enrollDevice, explicitCredentials, openVerificationPage, persistCredentials, readCredentials, selectStoredCredentials, validateCredentials, type DeviceCredentials } from "./device-enrollment";
 import { installManagedSession, managedSentinelIdentity, managedSessionIdentity } from "./managed-session";
 import { attachManagerProof, consumeManagerProof } from "./managed-session";
@@ -154,6 +155,8 @@ class SessionBusRuntime {
   private readonly nativeInputReceipt: NativeInputReceipt;
   private receiptContext: ExtensionContext | undefined;
   private receiptBindingGeneration = 0;
+  private managedSourceContext: { pcId: string; sessionId: string; instanceId: string; generation: number; ctx: ExtensionContext } | null = null;
+  private readonly managedHistorySource = new ManagedHistorySource({ binding: () => this.managedSourceContext });
 	private automaticCollabEnabled = false;
 	private automaticCollabSuspended = false;
 	private automaticCollabGeneration = 0;
@@ -290,6 +293,8 @@ class SessionBusRuntime {
     });
     this.nativeVoice = new NativeHostVoice({
       pi,
+      verifyManaged: claim => this.managedHistorySource.verifyVoiceAuthorization(claim),
+      isManagedCurrent: claim => this.managedHistorySource.isVoiceAuthorizationCurrent(claim),
       identity: () => {
         const client = this.client;
         const identity = this.automaticCollabIdentity;
@@ -328,6 +333,9 @@ class SessionBusRuntime {
 			sessionId: configuration.value.session.sessionId,
 		};
     this.receiptContext = ctx;
+    this.managedSourceContext = isRootInteractive(ctx) ? {
+      ...this.automaticCollabIdentity, generation: this.receiptBindingGeneration, ctx,
+    } : null;
     this.receiptBindingGeneration += 1;
 		const timers: ManagedTimers<ExtensionTimer> = {
 			setTimeout: (callback, delayMs) => ctx.setTimeout(callback, delayMs),
@@ -424,6 +432,8 @@ class SessionBusRuntime {
 	}
 
 	public shutdown(): void {
+    this.managedHistorySource.close();
+    this.managedSourceContext = null;
     attachManagerProof(undefined);
     this.wake?.close(); this.wake = undefined;
     this.correction?.close();
@@ -482,19 +492,19 @@ class SessionBusRuntime {
 		this.lastRegistryOutcome = undefined;
 	}
 
-  public voiceMessageStart(message: NativeVoiceMessage): void {
-    this.nativeVoice.messageStart(message);
+  public voiceMessageStart(message: NativeVoiceMessage): void | Promise<void> {
+    return this.nativeVoice.messageStart(message);
   }
 
-  public voiceMessageEnd(message: NativeVoiceMessage): void {
-    this.nativeVoice.messageEnd(message);
+  public voiceMessageEnd(message: NativeVoiceMessage): void | Promise<void> {
+    return this.nativeVoice.messageEnd(message);
   }
 
-  public voiceAgentEnd(event: NativeVoiceAgentEnd): void {
-    this.nativeVoice.agentEnd(event);
+  public voiceAgentEnd(event: NativeVoiceAgentEnd): void | Promise<void> {
+    return this.nativeVoice.agentEnd(event);
   }
 
-  public filterVoiceContext<T extends { role: string; customType?: string; details?: unknown }>(messages: T[]): T[] {
+  public filterVoiceContext<T extends { role: string; customType?: string; details?: unknown }>(messages: T[]): T[] | Promise<T[]> {
     return this.nativeVoice.filterContext(messages);
   }
 
@@ -909,6 +919,7 @@ class SessionBusRuntime {
 				return;
 			}
 			if (room === null) {
+        this.managedHistorySource.close();
 				// Absence/ambiguity is not an authoritative stop signal. Only observe:
 				// never create a host, so an explicitly stopped host stays stopped.
 				this.automaticCollabReady = false;
@@ -918,6 +929,7 @@ class SessionBusRuntime {
 			}
 			const hostId = `${room.host.instanceId}:${room.host.generation}`;
 			if (room.url === null) {
+        this.managedHistorySource.close();
 				this.automaticCollabHostId = hostId;
 				this.automaticCollabReady = false;
 				this.unpublishAutomaticRoom(generation);
@@ -925,6 +937,18 @@ class SessionBusRuntime {
 				return;
 			}
 			const nativeLink = validateCollabWebLink(room.url);
+      if (managedNativeRelay(nativeLink) !== null) {
+        // Local native capabilities are private even when runtime enrollment is unavailable.
+        this.unpublishAutomaticRoom(generation);
+        const ready = await this.managedHistorySource.start(nativeLink);
+        if (generation !== this.automaticCollabGeneration || this.sessionId !== sessionId) return;
+        this.automaticCollabHostId = hostId;
+        this.automaticCollabReady = ready;
+        this.setNeedsInput(room.host.inputRequired);
+        this.scheduleAutomaticCollabRetry(ctx, generation, AUTO_COLLAB_WATCHDOG_MS);
+        return;
+      }
+      this.managedHistorySource.close();
 			const webLink = deriveEnrolledRoomWebLink(nativeLink, this.enrollmentDashboard);
 			if (nativeLink !== this.automaticNativeRoomLink) {
 				this.receiptBindingGeneration += 1;
@@ -1509,13 +1533,13 @@ export default function sessionBusExtension(pi: ExtensionAPI): void {
 			event.signal,
 		);
 	});
-  pi.on("context", (event, ctx) => {
+  pi.on("context", async (event, ctx) => {
     runtime.observeCollaborationInput(event.messages, ctx);
-    return { messages: runtime.filterManagerContext(runtime.filterCorrectionContext(runtime.filterVoiceContext(event.messages), ctx), ctx) };
+    return { messages: runtime.filterManagerContext(runtime.filterCorrectionContext(await runtime.filterVoiceContext(event.messages), ctx), ctx) };
   });
   pi.on("message_start", (event, ctx) => {
     runtime.observeCollaborationInput([event.message], ctx);
-    runtime.voiceMessageStart(event.message);
+    return runtime.voiceMessageStart(event.message);
   });
   pi.on("message_end", event => runtime.voiceMessageEnd(event.message));
 	pi.on("agent_end", (event, ctx) => {
@@ -1523,7 +1547,7 @@ export default function sessionBusExtension(pi: ExtensionAPI): void {
 		runtime.syncSessionName(ctx);
 		runtime.setIdle(true);
 		runtime.confirmCompletion(event.willContinue);
-		runtime.voiceAgentEnd(event);
+    return runtime.voiceAgentEnd(event);
 	});
 	pi.on("session_shutdown", () => {
 		runtime.shutdown();
