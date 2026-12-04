@@ -95,7 +95,6 @@ export class ManagedHistorySource {
   private hashes: string[] = [];
   private contentGeneration = randomUUID();
   private hostKey = "";
-  private confirmationPending = false;
   private readonly voiceAuthorizations = new Map<string, VoiceAuthorization>();
   private voiceAuthorizing = false;
   constructor(private readonly options: ManagedHistorySourceOptions) {}
@@ -349,19 +348,6 @@ export class ManagedHistorySource {
       const context = this.options.binding()!;
       if (operation.op === "binding") return { ok: true, binding };
       if (operation.op === "voice-authorize") return await this.authorizeVoice(operation, binding, context);
-      if (operation.op === "confirm-device") {
-        if (this.confirmationPending || !context.ctx.hasUI || context.ctx.mode !== "tui" ||
-            !/^[\w-]{1,128}$/.test(operation.deviceId) || typeof operation.fingerprint !== "string" || !/^[A-Za-z0-9 :_-]{8,256}$/.test(operation.fingerprint) || typeof operation.canWrite !== "boolean") return { ok: false, code: "denied" };
-        this.confirmationPending = true;
-        try {
-          const message = `Device: ${operation.deviceId}\nFingerprint: ${operation.fingerprint}\nRights: ${operation.canWrite ? "read and control" : "read only"}\nCompare this fingerprint with the browser before approving. Approve only at the native owner terminal.`;
-          // Native18.22.1 confirm uses the local hook selector, not collab's pending UI requests.
-          // hasUI/mode alone do not authenticate an approver; never substitute collab-aware select.
-          const accepted = await context.ctx.ui.confirm("Pair managed history device?", message);
-          const after = await this.binding();
-          return { ok: true, binding, accepted: accepted === true && this.options.binding() === context && JSON.stringify(after) === JSON.stringify(binding) };
-        } finally { this.confirmationPending = false; }
-      }
       const canonical = this.canonical(binding);
       if (operation.op === "verify-input") {
         const entry = context.ctx.sessionManager.getEntry(operation.entryId);

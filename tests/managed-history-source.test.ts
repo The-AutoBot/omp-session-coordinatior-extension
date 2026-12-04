@@ -42,10 +42,9 @@ async function fixture() {
   let branch = Array.from({ length: 250 }, (_, i) => ({ id: `entry-${i}`, parentId: i ? `entry-${i - 1}` : null,
     timestamp: "2026-01-01T00:00:00.000Z", type: "custom_message", customType: "fixture", content: `body-${i}`, details: {} })) as SessionEntry[];
   let room: RegistryRoom | null = { host: { instanceId: "host-one", generation: 1, sessionId: "session-one", connected: true, access: "control", inputRequired: false }, url: nativeLink };
-  let confirm = async (_title: string, _message: string): Promise<boolean> => false;
   const ctx = { mode: "tui", hasUI: true, ui: {
-    confirm: (title: string, message: string) => confirm(title, message),
-    select: () => { throw Error("Pairing must not use a collab-forwarded selector"); } },
+    confirm: () => { throw Error("Managed history source must not request device approval"); },
+    select: () => { throw Error("Managed history source must not request device approval"); } },
     sessionManager: { getSessionId: () => "session-one", getBranch: () => branch,
       getEntries: () => { throw new Error("Off-branch catalogue must not be read"); },
       getEntry: (id: string) => branch.find(entry => entry.id === id) } } as unknown as ExtensionContext;
@@ -67,7 +66,6 @@ async function fixture() {
   return { source, pointer, request, runtime, directory, root, nativeLink,
     get branch() { return branch; }, set branch(value: SessionEntry[]) { branch = value; },
     get room() { return room; }, set room(value: RegistryRoom | null) { room = value; },
-    set confirm(value: typeof confirm) { confirm = value; },
     detach() { binding = null; } };
 }
 
@@ -129,29 +127,10 @@ describe("private managed canonical history source", () => {
     expect((await f.source.handle({ ...operation, senderName: "Device B" })).matched).toBe(false);
     expect((await f.source.handle({ ...operation, contentDigest: await fingerprintInput([{ type: "text", text: content.slice(0, 4096) }]) })).matched).toBe(false);
   }, 120_000);
-  it("uses only native owner confirmation; cancellation, host rotation and session switch deny", async () => {
+  it("rejects removed confirmation IPC without invoking native UI", async () => {
     const f = await fixture();
-    const operation = { op: "confirm-device" as const, fingerprint: "1234 5678 9abc def0", deviceId: "browser-one", canWrite: true };
-    expect((await f.source.handle(operation)).accepted).toBe(false);
-    f.confirm = async (title, message) => {
-      expect(title).toBe("Pair managed history device?");
-      expect(message).toContain(`Device: ${operation.deviceId}`);
-      expect(message).toContain(`Fingerprint: ${operation.fingerprint}`);
-      expect(message).toContain("Rights: read and control");
-      return false;
-    };
-    expect((await f.source.handle(operation)).accepted).toBe(false);
-    f.confirm = async () => true;
-    expect((await f.source.handle(operation)).accepted).toBe(true);
-    f.confirm = async (_title, message) => {
-      expect(message).toContain("Rights: read only");
-      return true;
-    };
-    expect((await f.source.handle({ ...operation, canWrite: false })).accepted).toBe(true);
-    f.confirm = async () => { f.room = { ...f.room!, host: { ...f.room!.host, generation: 2 } }; return true; };
-    expect((await f.source.handle(operation)).accepted).toBe(false);
-    f.confirm = async () => { f.detach(); return true; };
-    expect((await f.source.handle(operation)).accepted).toBe(false);
+    expect(await f.request({ op: "confirm-device", fingerprint: "1234 5678 9abc def0", deviceId: "browser-one", canWrite: true })).toEqual({ ok: false, code: "invalid" });
+    expect((await f.request({ op: "binding" }))!.ok).toBe(true);
   }, 120_000);
   it("rejects runtime rendezvous replacement and foreign/stale native hosts", async () => {
     const f = await fixture();
