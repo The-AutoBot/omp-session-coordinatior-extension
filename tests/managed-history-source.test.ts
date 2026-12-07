@@ -200,6 +200,27 @@ describe("private managed canonical history source", () => {
     expect((await f.request({ op: "binding" }))!.ok).toBe(false);
     expect(await f.source.start(f.nativeLink)).toBe(false);
   }, 30_000);
+  it("keeps serving after a caller disconnects during an asynchronous native reply", async () => {
+    const f = await fixture(), paused = Promise.withResolvers<void>();
+    const entered = f.pauseDiscovery(paused.promise);
+    const failure = Promise.withResolvers<never>();
+    const caller = connect({ path: f.pointer.endpoint, signal: AbortSignal.timeout(10_000) });
+    caller.on("error", failure.reject);
+    caller.once("connect", () => caller.write(JSON.stringify({
+      version: 1, token: f.pointer.token, requestId: "abandoned-binding", operation: { op: "binding" },
+    }) + "\n"));
+    try {
+      await Promise.race([entered, failure.promise]);
+      const closed = Promise.withResolvers<void>();
+      caller.once("close", closed.resolve);
+      caller.destroy();
+      await closed.promise;
+      paused.resolve();
+      const subsequent = await f.request({ op: "binding" });
+      expect(subsequent).toMatchObject({ ok: true, binding: { sessionId: "session-one", instanceId: "extension-one" } });
+      expect((await f.request({ op: "branch", limit: 100 }))!.ok).toBe(true);
+    } finally { caller.destroy(); paused.resolve(); }
+  }, 30_000);
   it("does not adopt a different native link's in-flight successful start", async () => {
     const f = await fixture(), paused = Promise.withResolvers<void>();
     try {

@@ -8,6 +8,8 @@ With the matching PC Runtime explicitly enabled and the native default profile u
 
 Automatic managed recovery clears a previous registry error and retry count only after the current session/source binding reports ready. A still-starting or superseded source cannot retire a successor's failure. A scheduled healthy watchdog alone is not a recovering state.
 
+Private IPC transport failures close only that caller's socket. A peer disconnecting while a native reply is pending must not raise an uncaught socket error in OMP or prevent subsequent authenticated requests; already admitted native work is not cancelled by reply loss.
+
 The matching coordinator/runtime automatically enroll browser device keys under the existing authenticated portal and owner-bound PC/session access. There is no separate browser fingerprint approval or native-terminal confirmation. This trusts the authorization service and current authenticated discovery producer; it is not independent protection against that service enrolling a device. Native source IPC still validates its private runtime binding, process identity and current source generation on every request.
 
 Windows source IPC checks the actual private DACL, process lifetime and loopback listener through Win32 APIs on each access; it does not cache authorization by path, timestamp or TTL. Installation leaves existing native processes on their loaded code. Enablement applies to new processes or a user-directed full restart/resume, never `/reload` or an automatic user-session restart.

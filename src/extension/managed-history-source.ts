@@ -213,6 +213,9 @@ export class ManagedHistorySource {
     }
   }
   private accept(socket: Socket): void {
+    // Transport failures belong to this caller, not the native OMP process.
+    // A peer may close after the writable-state check and fail end() asynchronously.
+    socket.on("error", () => socket.destroy());
     if (this.sockets.size >= 8) { socket.destroy(); return; }
     this.sockets.add(socket);
     socket.once("close", () => this.sockets.delete(socket));
@@ -232,7 +235,7 @@ export class ManagedHistorySource {
           if (!token || request.version !== 1 || typeof request.token !== "string" || request.token.length !== token.length ||
               !timingSafeEqual(Buffer.from(request.token), Buffer.from(token)) || typeof request.requestId !== "string" || !/^[\w-]{1,128}$/.test(request.requestId)) { socket.destroy(); return; }
           const result = await this.handle(request.operation);
-          if (!socket.destroyed) {
+          if (!socket.destroyed && socket.writable && !socket.writableEnded) {
             socket.end(JSON.stringify({ version: 1, requestId: request.requestId, result }) + "\n");
           }
         } catch { socket.destroy(); }
