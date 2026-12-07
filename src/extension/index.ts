@@ -742,7 +742,8 @@ class SessionBusRuntime {
 				? "manual"
 				: this.automaticRoomPublished ? "acknowledged" : this.automaticRoomWebLink === undefined ? "none" : "pending",
 			retryAttempt: this.automaticCollabRetryAttempt,
-			recovering: this.automaticCollabEnsuring || this.automaticCollabRetryTimer !== undefined,
+			recovering: this.automaticCollabEnabled && !this.automaticCollabSuspended &&
+				(!this.automaticCollabReady || lastError !== undefined),
 			...(lastError === undefined
 				? {}
 				: {
@@ -940,11 +941,19 @@ class SessionBusRuntime {
       if (managedNativeRelay(nativeLink) !== null) {
         // Local native capabilities are private even when runtime enrollment is unavailable.
         this.unpublishAutomaticRoom(generation);
+        const binding = this.managedSourceContext;
+        const previousFailure = this.automaticCollabLastError;
         const ready = await this.managedHistorySource.start(nativeLink);
-        if (generation !== this.automaticCollabGeneration || this.sessionId !== sessionId) return;
+        if (generation !== this.automaticCollabGeneration || this.sessionId !== sessionId ||
+            this.managedSourceContext !== binding || !this.acceptsLifecycle(ctx)) return;
         this.automaticCollabHostId = hostId;
         this.automaticCollabReady = ready;
         this.setNeedsInput(room.host.inputRequired);
+        if (ready && this.automaticCollabLastError === previousFailure) {
+          this.automaticCollabRetryAttempt = 0;
+          this.markAutomaticCollabRecovered(generation);
+        }
+        this.publishAutomaticCollabDiagnostic();
         this.scheduleAutomaticCollabRetry(ctx, generation, AUTO_COLLAB_WATCHDOG_MS);
         return;
       }

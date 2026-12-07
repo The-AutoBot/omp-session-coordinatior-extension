@@ -49,7 +49,13 @@ async function fixture() {
       getEntries: () => { throw new Error("Off-branch catalogue must not be read"); },
       getEntry: (id: string) => branch.find(entry => entry.id === id) } } as unknown as ExtensionContext;
   let binding: { pcId: string; sessionId: string; instanceId: string; generation: number; ctx: ExtensionContext } | null = { pcId: "fixture-pc", sessionId: "session-one", instanceId: "extension-one", generation: 1, ctx };
-  const source = new ManagedHistorySource({ root, binding: () => binding, discover: async () => room });
+  let discoveryPause: Promise<void> | undefined;
+  let discoveryEntered: (() => void) | undefined;
+  const source = new ManagedHistorySource({ root, binding: () => binding, discover: async () => {
+    discoveryEntered?.();
+    await discoveryPause;
+    return room;
+  } });
   cleanup.push(async () => { source.close(); });
   expect(await source.start(nativeLink)).toBe(true);
   const pointer = JSON.parse(await readFile(join(directory, "sources", "extension-one.json"), "utf8")) as ManagedSourcePointer;
@@ -66,6 +72,12 @@ async function fixture() {
   return { source, pointer, request, runtime, directory, root, nativeLink,
     get branch() { return branch; }, set branch(value: SessionEntry[]) { branch = value; },
     get room() { return room; }, set room(value: RegistryRoom | null) { room = value; },
+    pauseDiscovery(pause: Promise<void>) {
+      discoveryPause = pause;
+      const entered = Promise.withResolvers<void>();
+      discoveryEntered = entered.resolve;
+      return entered.promise;
+    },
     detach() { binding = null; } };
 }
 
@@ -187,5 +199,18 @@ describe("private managed canonical history source", () => {
     await execute("icacls.exe", [runtimeFile, "/grant", "*S-1-1-0:R"]);
     expect((await f.request({ op: "binding" }))!.ok).toBe(false);
     expect(await f.source.start(f.nativeLink)).toBe(false);
+  }, 30_000);
+  it("does not adopt a different native link's in-flight successful start", async () => {
+    const f = await fixture(), paused = Promise.withResolvers<void>();
+    try {
+      const entered = f.pauseDiscovery(paused.promise);
+      const original = f.source.start(f.nativeLink);
+      await entered;
+      const successor = f.source.start(f.nativeLink.replace("fixture-room", "successor-room"));
+      paused.resolve();
+      expect(await successor).toBe(false);
+      expect(await original).toBe(true);
+      expect((await f.request({ op: "binding" }))!.ok).toBe(true);
+    } finally { paused.resolve(); }
   }, 30_000);
 });

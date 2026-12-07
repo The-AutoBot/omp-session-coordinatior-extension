@@ -6,6 +6,8 @@ Standalone native OMP client extension extracted from the session coordinator se
 
 With the matching PC Runtime explicitly enabled and the native default profile using its loopback relay, the browser requests the latest 100 branch entries, earlier pages on demand, large bodies separately and subagent transcripts only when opened. The native full snapshot stays on the PC; encrypted immutable blocks resume through the broker cache without treating cached presentation as permission to send.
 
+Automatic managed recovery clears a previous registry error and retry count only after the current session/source binding reports ready. A still-starting or superseded source cannot retire a successor's failure. A scheduled healthy watchdog alone is not a recovering state.
+
 The matching coordinator/runtime automatically enroll browser device keys under the existing authenticated portal and owner-bound PC/session access. There is no separate browser fingerprint approval or native-terminal confirmation. This trusts the authorization service and current authenticated discovery producer; it is not independent protection against that service enrolling a device. Native source IPC still validates its private runtime binding, process identity and current source generation on every request.
 
 Windows source IPC checks the actual private DACL, process lifetime and loopback listener through Win32 APIs on each access; it does not cache authorization by path, timestamp or TTL. Installation leaves existing native processes on their loaded code. Enablement applies to new processes or a user-directed full restart/resume, never `/reload` or an automatic user-session restart.

@@ -101,7 +101,9 @@ export class ManagedHistorySource {
 
   async start(nativeLink: string): Promise<boolean> {
     if (!managedNativeRelay(nativeLink)) { this.close(); return false; }
-    if (this.starting) return this.starting;
+    // A successor must never inherit an earlier link/binding's successful start.
+    // The existing watchdog retries after this single flight has settled.
+    if (this.starting) return false;
     const epoch = this.epoch;
     const task = this.open(nativeLink, epoch);
     this.starting = task;
