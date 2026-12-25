@@ -154,8 +154,8 @@ test("native completion exposes capacity and explicitly retries the retained ori
     logger: { info(...value: unknown[]) { diagnostics.push(value); }, warn(...value: unknown[]) { diagnostics.push(value); }, debug(...value: unknown[]) { diagnostics.push(value); } },
   } as unknown as ExtensionAPI;
   const ctx = {
-    mode: "tui", hasUI: true, cwd: "/owned", isIdle: () => true,
-    sessionManager: { getSessionId: () => "capacity-test", getSessionName: () => "Owned capacity", getHeader: () => ({ titleSource: "user" }), getEntries: () => [] },
+    mode: "tui", hasUI: true, cwd: "/owned", isIdle: () => true, agent: { kind: "main" },
+    sessionManager: { getSessionId: () => "capacity-test", getSessionName: () => "Owned capacity", getHeader: () => ({ titleSource: "user" }), getEntries: () => [], getBranch: () => [], getSessionFile: () => undefined },
     ui: { notify(message: string) { notices.push(message); } },
     setTimeout: (callback: () => void, delay: number) => f.clock.setTimeout(callback, delay),
     setInterval: (callback: () => void, delay: number) => f.clock.setInterval(callback, delay),

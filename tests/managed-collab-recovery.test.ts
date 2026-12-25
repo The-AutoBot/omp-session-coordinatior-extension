@@ -56,8 +56,8 @@ async function fixture() {
     registerCommand() {}, registerTool(value: { name: string }) { if (value.name === "session_bus") tool = value as unknown as typeof tool; },
     logger: { info(...values: unknown[]) { logs.push(values); }, warn(...values: unknown[]) { logs.push(values); }, debug(...values: unknown[]) { logs.push(values); } },
   } as unknown as ExtensionAPI;
-  const context = () => ({ mode: "tui", hasUI: true, cwd: "/owned", isIdle: () => true,
-    sessionManager: { getSessionId: () => sessionId, getSessionName: () => "Recovery fixture", getHeader: () => ({ titleSource: "user" }), getEntries: () => [] },
+  const context = () => ({ mode: "tui", hasUI: true, cwd: "/owned", isIdle: () => true, agent: { kind: "main" },
+    sessionManager: { getSessionId: () => sessionId, getSessionName: () => "Recovery fixture", getHeader: () => ({ titleSource: "user" }), getEntries: () => [], getBranch: () => [], getSessionFile: () => undefined },
     ui: { notify() {} }, setTimeout: (callback: () => void, delay: number) => clock.setTimeout(callback, delay),
     setInterval: (callback: () => void, delay: number) => clock.setInterval(callback, delay), clearTimer: (timer: number) => clock.clearTimer(timer),
   } as unknown as ExtensionContext);
