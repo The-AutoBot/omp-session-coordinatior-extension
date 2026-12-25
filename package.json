@@ -29,10 +29,10 @@
     "test": "bun test tests/*.test.ts",
     "smoke": "bun --no-env-file tests/consumer-smoke.ts"
   },
-  "dependencies": { "zod": "^4.1.0" },
+  "dependencies": { "zod": "^4.6.6" },
   "devDependencies": {
-    "@oh-my-pi/pi-coding-agent": "18.3.0",
-    "@types/bun": "latest",
+    "@oh-my-pi/pi-coding-agent": "19.8.14",
+    "@types/bun": "1.4.0",
     "typescript": "^5.9.0"
   }
 }
