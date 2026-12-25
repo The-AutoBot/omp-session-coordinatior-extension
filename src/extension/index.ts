@@ -37,6 +37,7 @@ import type { ManagerOperation, ManagerResult } from "../shared/manager";
 import { ManagementInput } from "./management-input";
 import { installReportsTool } from "./reports";
 import type { ReportPublish } from "../shared/reports";
+import { installPlanUpdates } from "./plan-updates";
 
 const MAX_SESSION_FIELD_LENGTH = 200;
 const MAX_CWD_LENGTH = 2_048;
@@ -1323,6 +1324,7 @@ export default function sessionBusExtension(pi: ExtensionAPI): void {
 	const runtime = new SessionBusRuntime(pi);
 	installManagedSession(pi);
   installReportsTool(pi, (ctx, report) => runtime.publishReport(ctx, report));
+	installPlanUpdates(pi, isEligibleSession);
 	const urlParameter = pi
 		.arktype("1 <= string <= 2048")
 		.narrow((value, issue) => URL.canParse(value) || issue.mustBe("a valid URL"));
