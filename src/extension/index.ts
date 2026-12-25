@@ -37,6 +37,7 @@ import type { ManagerOperation, ManagerResult } from "../shared/manager";
 import { ManagementInput } from "./management-input";
 import { installReportsTool } from "./reports";
 import type { ReportPublish } from "../shared/reports";
+import { installOptionalQuestionTool, OptionalQuestionSession } from "./optional-questions";
 import { installPlanUpdates } from "./plan-updates";
 
 const MAX_SESSION_FIELD_LENGTH = 200;
@@ -151,6 +152,10 @@ class SessionBusRuntime {
     if (ctx.sessionManager === this.receiptContext?.sessionManager && isRootInteractive(ctx)) return this.correction?.markAnswer(event);
   }
   public invalidateConsultation(): void { this.consult?.invalidate(); }
+  private optionalQuestions: OptionalQuestionSession | undefined;
+  public optionalQuestionSession(ctx: ExtensionContext): OptionalQuestionSession | undefined {
+    if (this.acceptsLifecycle(ctx)) return this.optionalQuestions;
+  }
 	private client: SessionBusClient<ExtensionTimer> | undefined;
 	private namingBinding: {
 		client: SessionBusClient<ExtensionTimer>;
@@ -368,6 +373,7 @@ class SessionBusRuntime {
 			url: configuration.value.url,
 			timers,
 			onInboundMessage: message => this.injectInboundMessage(message),
+      onOptionalQuestionDelivery: frame => this.optionalQuestionSession(ctx)?.deliver(frame),
       onVoiceCommand: command => this.nativeVoice.handle(command),
       onVoiceDisconnect: () => this.nativeVoice.close("closed"),
       onInputReceipt: request => this.nativeInputReceipt.handle(request),
@@ -384,6 +390,7 @@ class SessionBusRuntime {
 					this.handleClientStatus(status, ctx);
           if (status.state !== "registered") this.wake?.disconnected();
           if (status.state === "registered") {
+            this.optionalQuestionSession(ctx)?.bind();
             attachManagerProof(challenge => {
               const sent = client.managerProof({ type: "manager_bind_proof", challengeId: challenge.challengeId, connectionId: challenge.connectionId, nonce: challenge.nonce });
               const confirm = (attempt: number): void => {
@@ -436,6 +443,7 @@ class SessionBusRuntime {
 		};
 		this.syncSessionName(ctx);
 		this.ensureAutomaticCollabWatchdog(ctx);
+    this.optionalQuestions = new OptionalQuestionSession(this.pi, ctx, client);
 		client.start();
 		return true;
 	}
@@ -453,6 +461,7 @@ class SessionBusRuntime {
 		this.cancelPairing();
 		this.namingBinding = undefined;
     this.receiptContext = undefined;
+    this.optionalQuestions = undefined;
     this.receiptBindingGeneration += 1;
     this.nativeVoice.close("closed");
 		if (this.automaticCollabEnabled) {
@@ -1324,6 +1333,7 @@ export default function sessionBusExtension(pi: ExtensionAPI): void {
 	const runtime = new SessionBusRuntime(pi);
 	installManagedSession(pi);
   installReportsTool(pi, (ctx, report) => runtime.publishReport(ctx, report));
+  installOptionalQuestionTool(pi, ctx => runtime.optionalQuestionSession(ctx));
 	installPlanUpdates(pi, isEligibleSession);
 	const urlParameter = pi
 		.arktype("1 <= string <= 2048")

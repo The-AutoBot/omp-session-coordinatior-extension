@@ -8,6 +8,10 @@ import { inputReceiptRequestSchema, inputReceiptResultSchema } from "./collab-in
 import { managedBindingSchema } from "./managed-history";
 import { reportPublishFrameSchema, reportResultFrameSchema } from "./reports";
 import {
+  optionalQuestionBindFrameSchema, optionalQuestionCommandFrameSchema, optionalQuestionDeliveryFrameSchema,
+  optionalQuestionReceiptFrameSchema, optionalQuestionResultFrameSchema,
+} from "./optional-questions";
+import {
   inspectClientRequestSchema, inspectClientResultSchema, inspectCancelSchema,
   inspectHostRequestSchema, inspectResponseSchema,
 } from "./session-consult";
@@ -356,6 +360,9 @@ export const clientFrameSchema = z.discriminatedUnion("type", [
     })
     .strict(),
   reportPublishFrameSchema,
+  optionalQuestionBindFrameSchema,
+  optionalQuestionCommandFrameSchema,
+  optionalQuestionReceiptFrameSchema,
 ]);
 
 /** Definitive non-admission; never an ACK or a transport failure. No payload metadata. */
@@ -418,6 +425,8 @@ export const serverFrameSchema = z.discriminatedUnion("type", [
     })
     .strict(),
   reportResultFrameSchema,
+  optionalQuestionResultFrameSchema,
+  optionalQuestionDeliveryFrameSchema,
 ]);
 
 export type AutomaticCollabDiagnostic = z.infer<typeof automaticCollabDiagnosticSchema>;

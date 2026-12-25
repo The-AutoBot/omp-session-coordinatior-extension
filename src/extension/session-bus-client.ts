@@ -1,6 +1,7 @@
 import { createMachineHandshakeHeaders } from "../shared/machine-auth";
 import { NOTIFICATION_CAPACITY_ERROR_CODE } from "../shared/protocol";
 import type { ReportPublish, ReportPublishResult } from "../shared/reports";
+import type { OptionalQuestionCommand, OptionalQuestionDelivery, OptionalQuestionReceipt, OptionalQuestionResult } from "../shared/optional-questions";
 
 import {
 	automaticCollabDiagnosticSchema,
@@ -87,6 +88,7 @@ export interface SessionBusClientOptions<TTimer> {
   onRoomInputReceiptAvailable?(room: SessionRoom): Promise<boolean>;
 	onStatusChange?(status: SessionBusStatus): void;
 	onDiagnostic?(diagnostic: SessionBusDiagnostic): void;
+	onOptionalQuestionDelivery?(frame: OptionalQuestionDelivery): void;
 }
 
 export interface SessionBusStatus {
@@ -136,7 +138,8 @@ type CorrelatedServerFrame = Extract<
 			| "notification_read"
 			| "notification_session_read"
       | "session_inspect_response"
-      | "report_result";
+      | "report_result"
+      | "optional_question_result";
 	}
 >;
 
@@ -213,6 +216,7 @@ export class SessionBusClient<TTimer> {
 	private readonly interactiveRoot: boolean;
 	private lastRoomPublicationFailure: string | undefined;
 	private readonly onInboundMessage: (message: AgentMessage) => void | Promise<void>;
+	private readonly onOptionalQuestionDelivery: SessionBusClientOptions<TTimer>["onOptionalQuestionDelivery"];
 	private readonly session: Omit<SessionDescriptor, "connectedAt">;
   private readonly onVoiceCommand: ((command: VoiceHostCommand) => void) | undefined;
   private readonly onVoiceDisconnect: (() => void) | undefined;
@@ -264,6 +268,7 @@ export class SessionBusClient<TTimer> {
     this.managementIdentity = options.managementIdentity;
 		this.interactiveRoot = options.interactiveRoot === true;
 		this.onInboundMessage = options.onInboundMessage;
+		this.onOptionalQuestionDelivery = options.onOptionalQuestionDelivery;
     this.onVoiceCommand = options.onVoiceCommand;
     this.onVoiceDisconnect = options.onVoiceDisconnect;
     this.onInputReceipt = options.onInputReceipt;
@@ -520,6 +525,25 @@ export class SessionBusClient<TTimer> {
       throw new SessionBusError("invalid-server-frame");
     }
     return result;
+  }
+
+  public async optionalQuestion(journalId: string, command: OptionalQuestionCommand): Promise<OptionalQuestionResult> {
+    const requestId = crypto.randomUUID();
+    const { result } = await this.request(requestId, { type: "optional_question", requestId, journalId, command }, "optional_question_result");
+    if (result.status !== "refused" && result.id !== command.id) throw new SessionBusError("invalid-server-frame");
+    return result;
+  }
+
+  public bindOptionalQuestions(journalId: string): void {
+    if (!this.registered) return;
+    try { this.sendFrame({ type: "optional_question_bind", journalId }); }
+    catch { this.closeCurrentSocket(); }
+  }
+
+  public optionalQuestionReceipt(frame: OptionalQuestionReceipt): void {
+    if (!this.registered) return;
+    try { this.sendFrame(frame); }
+    catch { this.closeCurrentSocket(); }
   }
 
 	public async listNotifications(readState: NotificationReadState, limit: number): Promise<NotificationRecord[]> {
@@ -783,8 +807,12 @@ export class SessionBusClient<TTimer> {
 			case "notification_read":
 			case "notification_session_read":
       case "report_result":
+      case "optional_question_result":
 				this.resolvePending(frame);
 				return;
+      case "optional_question_delivery":
+        if (this.registered) this.onOptionalQuestionDelivery?.(frame);
+        return;
 			case "message":
 				void this.handleInboundMessage(frame.message);
 				return;
