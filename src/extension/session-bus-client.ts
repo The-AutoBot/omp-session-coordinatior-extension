@@ -1,5 +1,6 @@
 import { createMachineHandshakeHeaders } from "../shared/machine-auth";
 import { NOTIFICATION_CAPACITY_ERROR_CODE } from "../shared/protocol";
+import type { ReportPublish, ReportPublishResult } from "../shared/reports";
 
 import {
 	automaticCollabDiagnosticSchema,
@@ -134,7 +135,8 @@ type CorrelatedServerFrame = Extract<
 			| "notifications"
 			| "notification_read"
 			| "notification_session_read"
-      | "session_inspect_response";
+      | "session_inspect_response"
+      | "report_result";
 	}
 >;
 
@@ -511,6 +513,15 @@ export class SessionBusClient<TTimer> {
     return true;
   }
 
+  public async publishReport(report: ReportPublish): Promise<ReportPublishResult> {
+    const requestId = crypto.randomUUID();
+    const { result } = await this.request(requestId, { type: "report_publish", requestId, report }, "report_result");
+    if (result.status === "saved" && (result.report.id !== report.id || result.report.pcId !== this.session.pcId)) {
+      throw new SessionBusError("invalid-server-frame");
+    }
+    return result;
+  }
+
 	public async listNotifications(readState: NotificationReadState, limit: number): Promise<NotificationRecord[]> {
 		this.requireActiveCoordinator();
 		const requestId = crypto.randomUUID();
@@ -771,6 +782,7 @@ export class SessionBusClient<TTimer> {
 			case "notifications":
 			case "notification_read":
 			case "notification_session_read":
+      case "report_result":
 				this.resolvePending(frame);
 				return;
 			case "message":

@@ -6,6 +6,7 @@ import {
 import { z } from "zod";
 import { inputReceiptRequestSchema, inputReceiptResultSchema } from "./collab-input-receipts";
 import { managedBindingSchema } from "./managed-history";
+import { reportPublishFrameSchema, reportResultFrameSchema } from "./reports";
 import {
   inspectClientRequestSchema, inspectClientResultSchema, inspectCancelSchema,
   inspectHostRequestSchema, inspectResponseSchema,
@@ -354,6 +355,7 @@ export const clientFrameSchema = z.discriminatedUnion("type", [
       notificationId: notificationIdSchema,
     })
     .strict(),
+  reportPublishFrameSchema,
 ]);
 
 /** Definitive non-admission; never an ACK or a transport failure. No payload metadata. */
@@ -415,6 +417,7 @@ export const serverFrameSchema = z.discriminatedUnion("type", [
       notificationId: notificationIdSchema,
     })
     .strict(),
+  reportResultFrameSchema,
 ]);
 
 export type AutomaticCollabDiagnostic = z.infer<typeof automaticCollabDiagnosticSchema>;

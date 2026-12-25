@@ -35,6 +35,8 @@ import { attachManagerProof, consumeManagerProof } from "./managed-session";
 import { ManagerSummaryTimer, installSessionManager } from "./session-manager";
 import type { ManagerOperation, ManagerResult } from "../shared/manager";
 import { ManagementInput } from "./management-input";
+import { installReportsTool } from "./reports";
+import type { ReportPublish } from "../shared/reports";
 
 const MAX_SESSION_FIELD_LENGTH = 200;
 const MAX_CWD_LENGTH = 2_048;
@@ -1278,6 +1280,11 @@ class SessionBusRuntime {
 		);
 	}
 
+  public publishReport(ctx: ExtensionContext, report: ReportPublish) {
+    if (!this.acceptsLifecycle(ctx) || !this.client) throw new SessionBusError("not-registered");
+    return this.client.publishReport(report);
+  }
+
 	private requireClient(): SessionBusClient<ExtensionTimer> {
 		if (this.client === undefined) {
 			throw new SessionBusError(this.configurationError ?? "not-initialized");
@@ -1315,6 +1322,7 @@ class SessionBusRuntime {
 export default function sessionBusExtension(pi: ExtensionAPI): void {
 	const runtime = new SessionBusRuntime(pi);
 	installManagedSession(pi);
+  installReportsTool(pi, (ctx, report) => runtime.publishReport(ctx, report));
 	const urlParameter = pi
 		.arktype("1 <= string <= 2048")
 		.narrow((value, issue) => URL.canParse(value) || issue.mustBe("a valid URL"));
