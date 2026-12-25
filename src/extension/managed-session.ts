@@ -141,21 +141,38 @@ export class ManagedSessionBridge {
       description: "Initialize the first owned native journal.",
       handler: async (_args, ctx) => {
         // Only the runtime's first blank positional launch may materialize a session.
-        if (this.bootstrapped || this.binding || this.fenced || !process.argv.includes(`/${command}`) ||
-          ctx.mode !== "tui" || !ctx.hasUI || !ctx.isIdle() || ctx.hasPendingMessages() ||
-          ctx.sessionManager.getEntries().some(entry =>
-            !["model_change", "thinking_level_change", "service_tier_change"].includes(entry.type))) return;
-        const initialFile = ctx.sessionManager.getSessionFile();
-        if (initialFile) {
-          try {
-            const parent = plainPath(dirname(initialFile));
-            if (existsSync(initialFile) || !within(this.sessions, resolve(initialFile)) ||
-              (parent !== this.sessions && !within(this.sessions, parent))) return;
-          } catch { return; }
-        }
+        if (this.bootstrapped || !process.argv.includes(`/${command}`) ||
+          ctx.mode !== "tui" || !ctx.hasUI || isSubagent(ctx)) return;
         this.bootstrapped = true;
-        const result = await ctx.newSession();
-        if (!result.cancelled && this.identity(ctx) && this.role !== "session") {
+        const refuse = (code: string, message: string) => {
+          this.write("bootstrap-failure.json", { version: 1, launchId: this.launchId, pid: process.pid, code });
+          ctx.ui.notify(message, "error");
+        };
+        if (this.binding || ctx.sessionManager.getEntries().some(entry =>
+          !(entry.type === "model_change" || entry.type === "thinking_level_change" || entry.type === "service_tier_change" ||
+            (entry.type === "custom" && entry.customType === "session_activation" && entry.data === undefined)))) {
+          refuse("native-bootstrap-session-not-empty", "Runtime initialization refused because the session already has content.");
+          return;
+        }
+        if (!ctx.isIdle() || ctx.hasPendingMessages()) {
+          refuse("native-bootstrap-session-busy", "Runtime initialization refused because the session is busy.");
+          return;
+        }
+        const initialFile = ctx.sessionManager.getSessionFile();
+        if (this.fenced || (initialFile && !this.canBootstrapFile(initialFile))) {
+          refuse("native-bootstrap-journal-unowned", "Runtime initialization refused because the journal is not a new owned file.");
+          return;
+        }
+        const result = await ctx.newSession().catch(() => null);
+        if (!result) {
+          refuse("native-bootstrap-failed", "Runtime initialization could not create the journal.");
+          return;
+        }
+        if (result.cancelled) {
+          refuse("native-bootstrap-cancelled", "Runtime initialization was cancelled.");
+          return;
+        }
+        if (this.identity(ctx) && this.role !== "session") {
           await this.pi.setSessionName(this.role === "manager" ? "Manager" : "Sentinel");
         }
       },
@@ -195,6 +212,13 @@ export class ManagedSessionBridge {
     this.pi.on("session_shutdown", () => this.close());
   }
 
+  private canBootstrapFile(file: string): boolean {
+    try {
+      const parent = plainPath(dirname(file));
+      return !existsSync(file) && within(this.sessions, resolve(file)) &&
+        (parent === this.sessions || within(this.sessions, parent));
+    } catch { return false; }
+  }
   private fence(): void {
     this.fenced = true;
     this.unpublish();
