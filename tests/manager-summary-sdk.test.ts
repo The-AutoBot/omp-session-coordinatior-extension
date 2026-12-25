@@ -3,13 +3,15 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import type * as CodingAgent from '@oh-my-pi/pi-coding-agent';
 import type { ExtensionAPI, ExtensionContext } from '@oh-my-pi/pi-coding-agent';
+import type { StreamFn } from '@oh-my-pi/pi-agent-core';
 import type { Model } from '@oh-my-pi/pi-ai';
 import { resolveModelPolicy } from '@oh-my-pi/pi-catalog/compat/resolve';
 import { ManagerSummaryTimer, MANAGER_REVIEW_MS } from '../src/extension/session-manager';
 import type { ManagerOperation, ManagerResult } from '../src/shared/manager';
 
-test.each(['session-and-notification', 'notification-only'])('actual SDK %s summary isolates history and tools; visible result reaches canonical journal', async mode => {
+test.each(['session-and-notification', 'notification-only', 'codex-recovery'])('actual SDK %s summary runs without tools and posts to the canonical journal', async mode => {
   if (process.env.MANAGER_SUMMARY_SDK_CHILD === '1' && process.env.MANAGER_SUMMARY_SDK_MODE !== mode) return;
   if (process.env.MANAGER_SUMMARY_SDK_CHILD !== '1') {
     const root = await mkdtemp(join(tmpdir(), 'manager-summary-sdk-'));
@@ -26,6 +28,11 @@ test.each(['session-and-notification', 'notification-only'])('actual SDK %s summ
   process.env.PI_CODING_AGENT_DIR = join(root, 'agent');
   // Load the SDK only after this owned child's private configuration boundary exists.
   const sdk = await import('@oh-my-pi/pi-coding-agent');
+  if (mode === 'codex-recovery') {
+    await checkCodexTimer(root, sdk);
+    console.log('MANAGER_SUMMARY_SDK_PROOF=passed');
+    return;
+  }
   const { initializeExtensions } = await import('@oh-my-pi/pi-coding-agent/modes/runtime-init');
   const originalFetch = globalThis.fetch;
   const payloads: unknown[] = [], hookPayloads: unknown[] = [], operations: ManagerOperation[] = [];
@@ -113,3 +120,125 @@ test.each(['session-and-notification', 'notification-only'])('actual SDK %s summ
     console.log('MANAGER_SUMMARY_SDK_PROOF=passed');
   } finally { timer?.close(); await session.dispose(); globalThis.fetch = originalFetch; await server.stop(true); }
 }, 60000);
+
+async function checkCodexTimer(root: string, sdk: typeof CodingAgent) {
+  // Keep provider initialization inside the same isolated child as the SDK.
+  const { Agent } = await import('@oh-my-pi/pi-agent-core');
+  const { createAssistantMessageEventStream } = await import('@oh-my-pi/pi-ai');
+  const { getBundledModel } = await import('@oh-my-pi/pi-catalog/models');
+  const model = getBundledModel('openai-codex', 'gpt-6.1-sol');
+  expect(model.api).toBe('openai-codex-responses');
+
+  const deny = () => { throw Error('unexpected primary inference or network'); };
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = Object.assign(deny, { preconnect: deny });
+  const manager = sdk.SessionManager.inMemory(root);
+  const agent = new Agent({ initialState: { model, systemPrompt: [], tools: [], messages: [] }, streamFn: deny });
+  const calls: string[] = [];
+  const texts = ['Worker: updated its file.', '', 'Worker: recovered.', 'Worker: finished the next window.'];
+  const sideStreamFn: StreamFn = (wireModel, context, options) => {
+    expect(wireModel).toBe(model);
+    expect(context.tools).toEqual([]);
+    expect(options?.toolChoice).toBe('none');
+    const text = texts[calls.length]!;
+    calls.push(JSON.stringify(context.messages.filter(message => message.role === 'user')));
+    const stream = createAssistantMessageEventStream();
+    const message = {
+      role: 'assistant' as const, api: model.api, provider: model.provider, model: model.id, timestamp: Date.now(),
+      content: text ? [{ type: 'text' as const, text }] : [],
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+    };
+    if (text) {
+      const reply = { ...message, stopReason: 'stop' as const };
+      stream.push({ type: 'text_delta', contentIndex: 0, delta: text, partial: reply });
+      stream.push({ type: 'done', reason: 'stop', message: reply });
+    } else {
+      stream.push({ type: 'error', reason: 'error', error: { ...message, stopReason: 'error', errorMessage: 'synthetic provider failure with nonpublic diagnostic details' } });
+    }
+    return stream;
+  };
+  const settings = sdk.Settings.isolated();
+  const authStorage = await sdk.AuthStorage.create(':memory:');
+  const modelRegistry = new sdk.ModelRegistry(authStorage, undefined, { ignoreLocalModelConfig: true, settings, fetch: deny });
+  const session = new sdk.AgentSession({
+    agent, sideStreamFn, sessionManager: manager, settings, modelRegistry, memoryEnabled: false, disableExtensionDiscovery: true,
+  });
+  const managerId = crypto.randomUUID(), instanceId = crypto.randomUUID();
+  const target = { pcId: 'owned', sessionId: 'worker', instanceId: crypto.randomUUID() };
+  const binding = { managerId, instanceId, hostPcId: target.pcId, sessionId: manager.getSessionId(), launchId: crypto.randomUUID(), generation: 1 };
+  let now = MANAGER_REVIEW_MS * 3, callback: (() => void) | undefined;
+  const deliveries: Promise<boolean>[] = [];
+  let turnError: unknown;
+  let reviewFinished = Promise.withResolvers<void>();
+  const ctx = {
+    sessionManager: manager, isIdle: () => !session.isStreaming, hasPendingMessages: () => false,
+    setTimeout(fn: () => void, interval: number) { expect(interval).toBe(30 * 60 * 1000); callback = fn; return 1; },
+    clearTimer() { callback = undefined; },
+    async runEphemeralTurn(args: Parameters<typeof session.runEphemeralTurn>[0]) {
+      try { return await session.runEphemeralTurn(args); }
+      catch (error) { turnError = error; throw error; }
+      finally { setImmediate(reviewFinished.resolve); }
+    },
+  } as unknown as ExtensionContext;
+  const sendMessage: ExtensionAPI['sendMessage'] = (message, options) => { deliveries.push(session.sendCustomMessage(message, options)); };
+  const pi = { appendEntry: manager.appendCustomEntry.bind(manager), sendMessage } as unknown as ExtensionAPI;
+  const request = async (operation: ManagerOperation): Promise<ManagerResult> => {
+    switch (operation.kind) {
+      case 'status': return { ok: true, value: { kind: 'status', snapshot: { manager: { id: managerId, hostPcId: target.pcId, lifecycle: 'online', binding }, observedAt: now } } };
+      case 'list': return { ok: true, value: { kind: 'list', page: { items: [{ target, name: 'Worker', cwd: root, role: 'participant', online: true, idle: true, needsInput: false, inputRevision: null, managementAvailable: true, allowSteer: false, observedAt: now, task: null }], total: 1, nextCursor: null } } };
+      case 'notifications': return { ok: true, value: { kind: 'notifications', page: { items: [], nextCursor: null }, coverage: { from: operation.from, to: operation.to, complete: true, gaps: [] } } };
+      case 'changes': return { ok: true, value: { kind: 'changes', target, result: { kind: 'changes', sessionId: target.sessionId, from: operation.from, to: operation.to, entries: [{ at: operation.to - 1, text: `WINDOW_${operation.to / MANAGER_REVIEW_MS}_CHANGE` }], nextCursor: null, truncated: false, coverage: { from: operation.from, to: operation.to, complete: true, gaps: [] } } } };
+      default: throw Error('unexpected operation');
+    }
+  };
+  const timer = new ManagerSummaryTimer(pi, ctx, managerId, instanceId, () => true, request, () => now);
+  const posts = () => manager.getEntries().flatMap(entry => entry.type === 'custom_message' && entry.customType === 'manager:summary' && entry.display ? [entry.content] : []);
+  const tick = async () => {
+    turnError = undefined;
+    reviewFinished = Promise.withResolvers<void>();
+    now += MANAGER_REVIEW_MS;
+    callback!();
+    await reviewFinished.promise;
+    const dispatch = deliveries.shift();
+    if (!dispatch) throw Error('Manager did not post a review', { cause: turnError });
+    expect(await dispatch).toBe(false);
+  };
+  try {
+    await timer.reconcile();
+    timer.idle();
+    expect(calls).toEqual([]);
+    expect(posts()).toEqual([]);
+
+    await tick();
+    expect(posts()).toEqual(['Worker: updated its file.']);
+    expect(calls[0]).toContain('WINDOW_4_CHANGE');
+
+    await tick();
+    expect(calls).toHaveLength(2);
+    expect(posts()[1]).toMatch(/^Manager update failed: .+/);
+    expect(posts()[1]).not.toContain('nonpublic diagnostic details');
+    timer.idle();
+    expect(calls).toHaveLength(2);
+
+    await tick();
+    expect(calls).toHaveLength(3);
+    expect(calls[2]).toContain('WINDOW_5_CHANGE');
+    expect(calls[2]).toContain('WINDOW_6_CHANGE');
+    expect(posts()[2]).toBe('Worker: recovered.');
+
+    await tick();
+    expect(calls).toHaveLength(4);
+    expect(calls[3]).not.toContain('WINDOW_5_CHANGE');
+    expect(calls[3]).not.toContain('WINDOW_6_CHANGE');
+    expect(calls[3]).toContain('WINDOW_7_CHANGE');
+    expect(posts()[3]).toBe('Worker: finished the next window.');
+  } finally {
+    timer.close();
+    try { await session.dispose(); }
+    finally {
+      modelRegistry.dispose();
+      authStorage.close();
+      globalThis.fetch = originalFetch;
+    }
+  }
+}

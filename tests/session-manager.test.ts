@@ -3,7 +3,7 @@ import type { ExtensionAPI, ExtensionContext } from '@oh-my-pi/pi-coding-agent';
 import { installSessionManager, ManagerSummaryTimer, MANAGER_REVIEW_MS } from '../src/extension/session-manager';
 import { managerOperationSchema, type ManagerOperation, type ManagerResult } from '../src/shared/manager';
 
-function fixture(options: { entries?: unknown[]; changes?: boolean; partial?: boolean; unknown?: boolean; notifications?: boolean; listUnavailable?: boolean; inboxUnavailable?: boolean; notificationAt?: number } = {}) {
+function fixture(options: { entries?: unknown[]; changes?: boolean; changesOnlyThrough?: number; partial?: boolean; unknown?: boolean; notifications?: boolean; listUnavailable?: boolean; inboxUnavailable?: boolean; notificationAt?: number; replies?: (string | Error)[] } = {}) {
   const managerId = crypto.randomUUID(), instanceId = crypto.randomUUID();
   const target = { pcId: 'owned', sessionId: 'worker', instanceId: crypto.randomUUID() };
   let now = MANAGER_REVIEW_MS * 2, busy = false, pending = false, current = true;
@@ -16,11 +16,13 @@ function fixture(options: { entries?: unknown[]; changes?: boolean; partial?: bo
     setTimeout(fn: () => void) { const id = ++next; timers.set(id, fn); return id; }, clearTimer(id: number) { timers.delete(id); },
     async runEphemeralTurn(args: Parameters<NonNullable<ExtensionContext['runEphemeralTurn']>>[0]) {
       calls++;
-      expect(args.tools).toBe(false); expect(args.maxTokens).toBe(600);
+      expect(args.tools).toBe(false);
       const prompt = { role: 'user', content: [{ type: 'text', text: args.promptText }] };
       contexts.push(wake.filter([{ role: 'user', content: 'OLD_ROOT_MARKER' }, { customType: 'manager:update', content: 'OLD_WAKE' }, prompt]));
       if (release) { const gate = Promise.withResolvers<void>(); release = gate.resolve; await gate.promise; }
-      return { replyText: 'Worker: changed a file. Coverage limited where indicated.' };
+      const reply = options.replies?.[calls - 1];
+      if (reply instanceof Error) throw reply;
+      return { replyText: reply ?? 'Worker: changed a file. Coverage limited where indicated.' };
     },
   } as unknown as ExtensionContext;
   const request = async (operation: ManagerOperation): Promise<ManagerResult> => {
@@ -32,7 +34,10 @@ function fixture(options: { entries?: unknown[]; changes?: boolean; partial?: bo
       return { ok: true, value: { kind: 'notifications', page: { items: options.notifications ? [item, item] : [], nextCursor: options.partial ? 'opaque-more' : null }, coverage: { from: operation.from, to: operation.to, complete: !options.partial, gaps: options.partial ? ['Retention may omit older receipts'] : [] } } } as ManagerResult;
     }
     if (operation.kind === 'list') return options.listUnavailable ? { ok: false, code: 'runtime_unavailable' } : { ok: true, value: { kind: 'list', page: { items: [{ target, name: 'Worker', managedAgent: undefined }], total: 1, nextCursor: null } } } as ManagerResult;
-    if (operation.kind === 'changes') return { ok: true, value: { kind: 'changes', target, result: { kind: 'changes', sessionId: target.sessionId, from: operation.from, to: operation.to, entries: options.entries ?? (options.changes ? [{ at: operation.from, text: 'IN_WINDOW' }] : []), nextCursor: null, truncated: !!options.partial, coverage: { from: operation.from, to: operation.to, complete: !options.partial, gaps: options.partial ? ['Some entries omitted'] : [] } } } } as ManagerResult;
+    if (operation.kind === 'changes') {
+      const changed = options.changes && operation.to <= (options.changesOnlyThrough ?? Infinity);
+      return { ok: true, value: { kind: 'changes', target, result: { kind: 'changes', sessionId: target.sessionId, from: operation.from, to: operation.to, entries: options.entries ?? (changed ? [{ at: operation.from, text: `IN_WINDOW_${operation.to}` }] : []), nextCursor: null, truncated: !!options.partial, coverage: { from: operation.from, to: operation.to, complete: !options.partial, gaps: options.partial ? ['Some entries omitted'] : [] } } } } as ManagerResult;
+    }
     throw Error('unexpected_operation');
   };
   wake = new ManagerSummaryTimer(pi, ctx, managerId, instanceId, () => current, request, () => now);
@@ -100,6 +105,83 @@ test('single active summary fences interrupted output without disabling later du
       { from: MANAGER_REVIEW_MS * 2, to: MANAGER_REVIEW_MS * 3 },
       { from: MANAGER_REVIEW_MS * 3, to: MANAGER_REVIEW_MS * 4 },
     ]);
+  } finally { f.wake.close(); }
+});
+
+test('a twice-failed window is not retried a third time; the new window still gets one retry', async () => {
+  const f = fixture({ changes: true, replies: [Error('offline'), '  ', 'Recovered.'] });
+  try {
+    await f.wake.reconcile();
+    await f.tick();
+    expect(f.sent[0]!.message.content).toContain('the summary model request failed');
+    await f.tick();
+    expect(f.sent[1]!.message.content).toContain('the summary model returned no text');
+    expect(f.sent[1]!.message.content).toContain('The previous window could not be recovered.');
+    await f.tick();
+    const first = `IN_WINDOW_${3 * MANAGER_REVIEW_MS}`, second = `IN_WINDOW_${4 * MANAGER_REVIEW_MS}`;
+    expect(JSON.stringify(f.contexts[1])).toContain(first);
+    const final = JSON.stringify(f.contexts[2]);
+    expect(final).toContain(second);
+    expect(final).not.toContain(first);
+    expect(f.calls).toBe(3);
+    expect(f.sent[2]!.message.content).toBe('Recovered.');
+  } finally { f.wake.close(); }
+});
+
+test('an in-flight failure retries when the next tick is already due, even without fresh changes', async () => {
+  const lastChange = MANAGER_REVIEW_MS * 3;
+  const f = fixture({ changes: true, changesOnlyThrough: lastChange, replies: [Error('offline'), 'Recovered.'] });
+  try {
+    f.hold();
+    await f.wake.reconcile();
+    await f.tick();
+    await f.tick();
+    expect(f.calls).toBe(1);
+    expect(f.sent).toEqual([]);
+    f.release();
+    await f.flush();
+    expect(f.calls).toBe(2);
+    expect(f.sent.map(item => item.message.content)).toEqual(['Manager update failed: the summary model request failed.', 'Recovered.']);
+    expect(JSON.stringify(f.contexts[1])).toContain(`IN_WINDOW_${lastChange}`);
+  } finally { f.wake.close(); }
+});
+
+test('a retry expires if its next window is skipped or the Manager disconnects', async () => {
+  for (const reconnect of [false, true]) {
+    const f = fixture({ changes: true, replies: [Error('offline')] });
+    try {
+      await f.wake.reconcile();
+      await f.tick();
+      const failedChange = `IN_WINDOW_${f.now}`;
+      if (reconnect) {
+        f.wake.disconnected();
+        await f.wake.reconcile();
+        f.wake.idle();
+        await f.flush();
+      } else {
+        f.busy = true;
+        await f.tick();
+        f.busy = false;
+      }
+      expect(f.calls).toBe(1);
+      await f.tick();
+      expect(f.calls).toBe(2);
+      expect(JSON.stringify(f.contexts[1])).not.toContain(failedChange);
+      expect(f.sent).toHaveLength(2);
+    } finally { f.wake.close(); }
+  }
+});
+
+test('an overlong answer posts a clipped summary rather than dropping the window', async () => {
+  const f = fixture({ changes: true, replies: ['Worker: ' + 'x'.repeat(2400) + ' omit this tail'] });
+  try {
+    await f.wake.reconcile();
+    await f.tick();
+    const summary = f.sent[0]!.message.content;
+    expect(summary.startsWith('Worker: ')).toBe(true);
+    expect(summary.endsWith('…')).toBe(true);
+    expect(summary.length).toBeLessThanOrEqual(2400);
+    expect(summary).not.toContain('omit this tail');
   } finally { f.wake.close(); }
 });
 
