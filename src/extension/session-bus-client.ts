@@ -85,6 +85,8 @@ export interface SessionBusClientOptions<TTimer> {
   onInspect?(operation: InspectOperation, signal: AbortSignal): Promise<InspectResult>;
   onCorrection?(request: SentinelCorrectionRequest): void;
   onCorrectionCancel?(requestId: string): void;
+  onManagerPrompt?(frame: Extract<ServerFrame,{type:"manager_owner_prompt"}>): void;
+  onManagerInstruction?(frame: Extract<ServerFrame,{type:"manager_instruction"}>): void;
   onRoomInputReceiptAvailable?(room: SessionRoom): Promise<boolean>;
 	onStatusChange?(status: SessionBusStatus): void;
 	onDiagnostic?(diagnostic: SessionBusDiagnostic): void;
@@ -181,6 +183,7 @@ type HeaderCapableWebSocketConstructor = typeof WebSocket & {
 export class SessionBusClient<TTimer> {
   private managerPending = new Map<string, { resolve: (result: ManagerResult) => void; cancel: () => void }>();
   private managerConnectionId: string | undefined;
+  private managerInstructionVersion: 1 | undefined;
   public managementConnectionId() { return this.registered ? this.managerConnectionId : undefined; }
   public managerProof(proof: z.infer<typeof managerBindProofSchema>): boolean {
     if (!this.registered || proof.connectionId !== this.managerConnectionId) return false;
@@ -191,6 +194,8 @@ export class SessionBusClient<TTimer> {
   public managerRequest(raw: ManagerOperation, signal?: AbortSignal): Promise<ManagerResult> {
     const operation = managerOperationSchema.parse(raw);
     if (!this.registered || signal?.aborted) return Promise.resolve({ ok: false, code: "manager_unavailable" });
+    if ((operation.kind === "owner_input" || operation.kind === "instruct") && this.managerInstructionVersion !== 1)
+      return Promise.resolve({ ok: false, code: "activation_required" });
     if (this.managerPending.size >= MAX_PENDING_REQUESTS) return Promise.resolve({ ok: false, code: "capacity" });
     const requestId = crypto.randomUUID();
     const wire = JSON.stringify({ type: "manager_request", requestId, operation });
@@ -226,6 +231,8 @@ export class SessionBusClient<TTimer> {
   private readonly onInspect: SessionBusClientOptions<TTimer>["onInspect"];
   private readonly onCorrection: SessionBusClientOptions<TTimer>["onCorrection"];
   private readonly onCorrectionCancel: SessionBusClientOptions<TTimer>["onCorrectionCancel"];
+  private readonly onManagerPrompt: SessionBusClientOptions<TTimer>["onManagerPrompt"];
+  private readonly onManagerInstruction: SessionBusClientOptions<TTimer>["onManagerInstruction"];
   private readonly pendingCorrections = new Set<string>();
   private readonly inspections = new Map<string, AbortController>();
   private readonly onRoomInputReceiptAvailable: SessionBusClientOptions<TTimer>["onRoomInputReceiptAvailable"];
@@ -276,13 +283,19 @@ export class SessionBusClient<TTimer> {
     this.onInspect = options.onInspect;
     this.onCorrection = options.onCorrection;
     this.onCorrectionCancel = options.onCorrectionCancel;
+    this.onManagerPrompt = options.onManagerPrompt;
+    this.onManagerInstruction = options.onManagerInstruction;
     this.onRoomInputReceiptAvailable = options.onRoomInputReceiptAvailable;
 		this.onStatusChange = options.onStatusChange;
 		this.onDiagnostic = options.onDiagnostic;
 		this.session = options.session;
 		this.timers = options.timers;
 		this.machineKey = options.machineKey;
-		this.url = options.url;
+    if (this.interactiveRoot && options.onManagerInstruction) {
+      const url = new URL(options.url);
+      url.searchParams.set("managerInstructions", "1");
+      this.url = url.href;
+    } else this.url = options.url;
 	}
 
 	public start(): void {
@@ -695,6 +708,11 @@ export class SessionBusClient<TTimer> {
       if (wireBytes > 512 * 1024) { this.closeCurrentSocket(); return; }
       const result = managerResultFrameSchema.safeParse(rawFrame);
       if (result.success) { this.managerPending.get(result.data.requestId)?.resolve(result.data.result); return; }
+      if (this.managerInstructionVersion === 1) {
+        const inbound = serverFrameSchema.safeParse(rawFrame);
+        if (inbound.success && inbound.data.type === "manager_owner_prompt") this.onManagerPrompt?.(inbound.data);
+        if (inbound.success && inbound.data.type === "manager_instruction") this.onManagerInstruction?.(inbound.data);
+      }
       return;
     }
     if (typeof rawFrame === "object" && rawFrame !== null && "type" in rawFrame &&
@@ -745,6 +763,9 @@ export class SessionBusClient<TTimer> {
 		this.handleServerFrame(parsed.data);
 	}
 
+  public managerInstructionReceipt(frame: Extract<ClientFrame,{type:"manager_instruction_receipt"}>): void {
+    if (this.registered && this.managerInstructionVersion === 1) this.sendFrame(frame);
+  }
   public correctionResult(requestId: string, status: SentinelCorrectionStatus): void {
     this.pendingCorrections.delete(requestId);
     if (!this.registered) return;
@@ -791,6 +812,7 @@ export class SessionBusClient<TTimer> {
 			case "registered": {
 				this.registered = true;
         this.managerConnectionId = frame.managementConnectionId;
+        this.managerInstructionVersion = frame.managerInstructionVersion;
 				this.activeCoordinator = frame.coordinator;
 				this.reconnectAttempt = 0;
 				this.lastErrorCode = undefined;

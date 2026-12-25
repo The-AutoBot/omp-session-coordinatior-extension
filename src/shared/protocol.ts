@@ -16,7 +16,7 @@ import {
   inspectHostRequestSchema, inspectResponseSchema,
 } from "./session-consult";
 import { sentinelCorrectionRequestSchema, sentinelCorrectionCancelSchema, sentinelCorrectionResultSchema } from "./sentinel-correction";
-import { managementStateSchema, managerRequestSchema, managerCancelSchema, managerBindProofSchema, managerResultFrameSchema } from "./manager";
+import { managementStateSchema, managerRequestSchema, managerCancelSchema, managerBindProofSchema, managerResultFrameSchema, managerOwnerPromptSchema, managerInstructionFrameSchema, managerInstructionReceiptSchema } from "./manager";
 import { SESSION_ROLES, NOTIFICATION_KINDS, NOTIFICATION_OUTCOMES, NOTIFICATION_INPUT_TYPES, NOTIFICATION_READ_STATES, pcIdSchema, sessionIdSchema, notificationIdSchema, notificationKindSchema, notificationOutcomeSchema, notificationInputTypeSchema, notificationReadStateSchema, blockedNotificationContextSchema, completedNotificationContextSchema, terminalNotificationContextSchema, notificationRecordSchema, notificationSnapshotSchema } from "./notification-schema";
 export { SESSION_ROLES, NOTIFICATION_KINDS, NOTIFICATION_OUTCOMES, NOTIFICATION_INPUT_TYPES, NOTIFICATION_READ_STATES, pcIdSchema, sessionIdSchema, notificationIdSchema, notificationKindSchema, notificationOutcomeSchema, notificationInputTypeSchema, notificationReadStateSchema, blockedNotificationContextSchema, completedNotificationContextSchema, terminalNotificationContextSchema, notificationRecordSchema, notificationSnapshotSchema } from "./notification-schema";
 
@@ -300,6 +300,7 @@ export const clientFrameSchema = z.discriminatedUnion("type", [
   managerRequestSchema,
   managerCancelSchema,
   managerBindProofSchema,
+  managerInstructionReceiptSchema,
   sentinelCorrectionResultSchema,
   inspectClientRequestSchema,
   inspectClientResultSchema,
@@ -370,6 +371,8 @@ export const NOTIFICATION_CAPACITY_ERROR_CODE = "notification_capacity" as const
 
 export const serverFrameSchema = z.discriminatedUnion("type", [
   managerResultFrameSchema,
+  managerOwnerPromptSchema,
+  managerInstructionFrameSchema,
   sentinelCorrectionRequestSchema,
   sentinelCorrectionCancelSchema,
   inspectHostRequestSchema,
@@ -381,6 +384,7 @@ export const serverFrameSchema = z.discriminatedUnion("type", [
       sessionId: sessionIdSchema,
       coordinator: z.boolean(),
       managementConnectionId: z.string().uuid().optional(),
+      managerInstructionVersion: z.literal(1).optional(),
     })
     .strict(),
   z.object({ type: z.literal("sessions"), requestId: z.string().uuid(), sessions: z.array(sessionDescriptorSchema) }),

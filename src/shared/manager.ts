@@ -12,6 +12,22 @@ export const MANAGER_RECORD_BYTES = 128 * 1024;
 export const MANAGER_RESPONSE_BYTES = 512 * 1024;
 export const managerErrorCodeSchema = z.enum(["not_authorized", "manager_unavailable", "runtime_unavailable", "activation_required", "assignment_inactive", "revision_conflict", "target_conflict", "stale_target", "input_changed", "question_changed", "steer_disabled", "needs_owner", "busy", "capacity", "expired", "outcome_unknown", "invalid_request", "storage_unavailable"]);
 export type ManagerErrorCode = z.infer<typeof managerErrorCodeSchema>;
+export const MANAGER_INSTRUCTION_TTL_MS = 120_000;
+const promptText = z.string().min(1).max(8000);
+export function parseManagerInstruction(text: string) {
+  const match = /^(?:please\s+|(?:can|could)\s+you\s+(?:please\s+)?)?(?:tell|ask)\s+(.+?)\s+to\s+([\s\S]+)$/i.exec(text.trim());
+  if (!match || match[1]!.length > 400 || !match[2]!.trim()) return null;
+  return { selector: match[1]!, text: match[2]!.trim() };
+}
+const refusalReason = z.enum(["owner_request_required", "request_used", "no_match", "ambiguous", "not_authorized", "offline", "closed", "replaced", "activation_required", "expired", "busy"]);
+export const managerInstructionOutcomeSchema = z.discriminatedUnion("status", [
+  z.object({ status: z.literal("delivered") }).strict(),
+  z.object({ status: z.literal("waiting") }).strict(),
+  z.object({ status: z.literal("unknown") }).strict(),
+  z.object({ status: z.literal("refused"), reason: refusalReason }).strict(),
+]);
+export type ManagerInstructionOutcome = z.infer<typeof managerInstructionOutcomeSchema>;
+const instructionCandidate = z.object({ pc: z.string().max(200), pcId, name: z.string().max(200), sessionId, online: z.boolean() }).strict();
 export const managerTargetSchema = z.object({ pcId, sessionId, instanceId: uuid }).strict();
 export type ManagerTarget = z.infer<typeof managerTargetSchema>;
 export const managerBindingSchema = z.object({ managerId: uuid, hostPcId: pcId, launchId: uuid, sessionId, instanceId: uuid, generation: revision }).strict();
@@ -37,16 +53,23 @@ const managerChangesFields = { from: epoch, to: epoch, cursor: z.string().max(20
 const managerChangesResultSchema = z.object({ kind: z.literal("changes"), sessionId, from: epoch, to: epoch, entries: z.array(z.object({ at: epoch, text: z.string().max(8000) }).strict()).max(100), nextCursor: z.string().max(2048).nullable(), truncated: z.boolean(), coverage: z.object({ from: epoch, to: epoch, complete: z.boolean(), gaps: z.array(z.string().max(256)).max(16) }).strict() }).strict();
 export const managerNotificationSchema = notificationSnapshotSchema.extend({ title: z.string().max(200), body: z.string().max(1000) }).strict();
 export type ManagerNotification = z.infer<typeof managerNotificationSchema>;
-export const managerOperationSchema = z.discriminatedUnion("kind", [
+export const managerReadOperationSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("status") }).strict(),
   z.object({ kind: z.literal("list"), cursor: z.string().max(2048).optional() }).strict(),
   z.object({ kind: z.literal("inspect"), target: managerTargetSchema, operation: inspectOperationSchema }).strict(),
   z.object({ kind: z.literal("changes"), target: managerTargetSchema, ...managerChangesFields }).strict().refine(value => value.to >= value.from && value.to - value.from <= 1800000, "Invalid changes window"),
   z.object({ kind: z.literal("notifications"), from: epoch, to: epoch, limit: z.number().int().min(1).max(100).default(50), cursor: z.string().min(1).max(2048).optional() }).strict().refine(value => value.to >= value.from && value.to <= Date.now(), "Invalid notifications window"),
 ]);
+export const managerOperationSchema = z.discriminatedUnion("kind", [
+  ...managerReadOperationSchema.options,
+  z.object({ kind: z.literal("instruct"), inputId: uuid }).strict(),
+  z.object({ kind: z.literal("owner_input"), inputId: uuid, text: promptText.nullable() }).strict(),
+]);
 export type ManagerOperation = z.infer<typeof managerOperationSchema>;
 export const managerValueSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("status"), snapshot: managerSnapshotSchema }).strict(),
+  z.object({ kind: z.literal("owner_input") }).strict(),
+  z.object({ kind: z.literal("instruct"), outcome: managerInstructionOutcomeSchema, candidates: z.array(instructionCandidate).max(20).optional() }).strict(),
   z.object({ kind: z.literal("list"), page: managerPageSchema(managerSessionStatusSchema) }).strict(),
   z.object({ kind: z.literal("inspect"), result: inspectResultSchema }).strict(),
   z.object({ kind: z.literal("changes"), target: managerTargetSchema, result: managerChangesResultSchema }).strict(),
@@ -57,11 +80,16 @@ export type ManagerResult = z.infer<typeof managerResultSchema>;
 export const managerRequestSchema = z.object({ type: z.literal("manager_request"), requestId: uuid, operation: managerOperationSchema }).strict();
 export const managerResultFrameSchema = z.object({ type: z.literal("manager_result"), requestId: uuid, result: managerResultSchema }).strict();
 export const managerCancelSchema = z.object({ type: z.literal("manager_cancel"), requestId: uuid }).strict();
+export const managerOwnerPromptSchema = z.object({ type: z.literal("manager_owner_prompt"), inputId: uuid, text: promptText, expiresAt: epoch }).strict();
+export const managerInstructionFrameSchema = z.object({ type: z.literal("manager_instruction"), actionId: uuid, target: managerTargetSchema, text: promptText, expiresAt: epoch }).strict();
+export type ManagerInstructionFrame = z.infer<typeof managerInstructionFrameSchema>;
+export const managerInstructionReceiptSchema = z.object({ type: z.literal("manager_instruction_receipt"), actionId: uuid, outcome: managerInstructionOutcomeSchema }).strict();
 export const actionClaimSchema = z.object({ claimId: uuid, actionId: uuid, actor: z.literal("sentinel"), target: managerTargetSchema, inputRevision, askKey: z.string().regex(/^[a-f0-9]{64}$/).optional(), owner: z.object({ runtimeLeaseId: uuid, reviewerSessionId: sessionId, reviewerInstanceId: uuid }).strict(), runtimeLeaseId: uuid, expiresAt: epoch }).strict();
 export type ActionClaim = z.infer<typeof actionClaimSchema>;
 
 export const managerHumanOperationSchema = z.discriminatedUnion("kind", [
   z.object({ operationId: uuid, kind: z.literal("start"), hostPcId: pcId }).strict(),
+  z.object({ operationId: uuid, kind: z.literal("owner_prompt"), target: managerTargetSchema, text: promptText.nullable(), expiresAt: epoch }).strict(),
 ]);
 export type ManagerHumanOperation = z.infer<typeof managerHumanOperationSchema>;
 const runtimeBase = { operationId: uuid, expiresAt: epoch };
