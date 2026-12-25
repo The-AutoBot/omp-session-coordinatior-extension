@@ -1,10 +1,46 @@
-import type { ExtensionAPI } from '@oh-my-pi/pi-coding-agent';
+import type { ExtensionAPI, ToolResultEvent, ToolResultEventResult } from '@oh-my-pi/pi-coding-agent';
 import type { SentinelCorrectionRequest, SentinelCorrectionStatus } from '../shared/sentinel-correction';
+import type { InspectOperation, InspectResult } from '../shared/session-consult';
 
 type Entry = { request: SentinelCorrectionRequest; status?: SentinelCorrectionStatus; receipt?: SentinelCorrectionStatus; timer?: Timer };
 /** Only this live binding can authorize its custom messages; persisted/replayed entries fail closed. */
 export class SentinelCorrection {
   private readonly entries = new Map<string, Entry>();
+  private readonly asks = new Map<string, Extract<InspectOperation, {kind: 'prepare_automatic_answer'}> | null>();
+
+  openAsk(toolCallId: string): void {
+    if (this.asks.size < 32 && this.current()) this.asks.set(toolCallId, null);
+  }
+
+  prepareAnswer(operation: Extract<InspectOperation, {kind: 'prepare_automatic_answer'}>, signal: AbortSignal): InspectResult {
+    if (signal.aborted || !this.current() || !this.asks.has(operation.toolCallId) || operation.expiresAt <= Date.now() ||
+      operation.expiresAt > Date.now() + 120_000 || !Object.keys(operation.values).length || Object.keys(operation.values).length > 4) {
+      return {kind: 'error', code: 'unavailable'};
+    }
+    const previous = this.asks.get(operation.toolCallId);
+    if (previous && JSON.stringify(previous.values) !== JSON.stringify(operation.values)) return {kind: 'error', code: 'unavailable'};
+    this.asks.set(operation.toolCallId, operation);
+    return {kind: operation.kind, sessionId: this.sessionId};
+  }
+
+  markAnswer(event: ToolResultEvent): ToolResultEventResult | undefined {
+    if (event.toolName !== 'ask') return;
+    const prepared = this.asks.get(event.toolCallId);
+    this.asks.delete(event.toolCallId);
+    if (!prepared || event.isError || event.content.length !== 1) return;
+    const content = event.content[0];
+    const prefix = 'User answers:\n';
+    if (!content || content.type !== 'text' || !content.text.startsWith(prefix)) return;
+    const json = content.text.slice(prefix.length).trim();
+    let actual: unknown;
+    try { actual = JSON.parse(json); } catch { return; }
+    if (!actual || typeof actual !== 'object' || Array.isArray(actual)) return;
+    const keys = Object.keys(prepared.values);
+    if (Object.keys(actual).length !== keys.length || keys.some(key => JSON.stringify((actual as Record<string, unknown>)[key]) !== JSON.stringify(prepared.values[key]))) return;
+    // OMP does not identify which guest (or local terminal) won a same-value race.
+    return { content: [{type: 'text', text: `Sentinel automatic answer attempted. The submitted values match; this is not owner approval.\n${json}`}],
+      details: { ...(event.details && typeof event.details === 'object' ? event.details : {}), sentinelAutomatic: true } };
+  }
   constructor(private readonly pi: ExtensionAPI, private readonly current: () => boolean,
     private readonly sessionId: string, private readonly instanceId: string,
     private readonly report: (requestId: string, status: SentinelCorrectionStatus) => void) {}

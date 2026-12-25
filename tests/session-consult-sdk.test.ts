@@ -57,11 +57,19 @@ test('real public SDK consultation distinguishes loopback provider and native gu
   }] });
   try {
     await initializeExtensions(session, { reportSendError() { throw Error('unexpected-send'); }, reportRuntimeError() { throw Error('unexpected-runtime'); } });
-    const before = JSON.stringify(manager.getEntries());
+    const before = manager.getEntries();
+    const visible = JSON.stringify(manager.buildSessionContext().messages);
     const signal = AbortSignal.timeout(30000);
     const longResult = await consult!.handle({ kind: 'question', question: 'Synthetic informational question' }, signal);
     expect(longResult.kind, JSON.stringify(diagnostics)).toBe('answer');
     expect(longResult).toMatchObject({ kind: 'answer', text: longAnswer });
+    const first = manager.getEntries();
+    expect(JSON.stringify(manager.buildSessionContext().messages)).toBe(visible);
+    expect(first.slice(0, before.length)).toEqual(before);
+    const coldStart = first.slice(before.length);
+    expect(coldStart.some(entry => entry.type === 'model_usage')).toBe(true);
+    // OMP journals date/CWD prompt placement independently of model-visible history.
+    expect(coldStart.every(entry => entry.type === 'model_usage' || entry.type === 'custom' && entry.customType === 'date-cwd-reminder')).toBe(true);
     mode = 'loop';
     expect(await consult!.handle({ kind: 'question', question: '?' }, signal)).toEqual({ kind: 'error', code: 'question_failed' });
     expect(diagnostics.at(-1)).toMatchObject({ outcome: 'question_failed', reason: 'thinking-loop' });
@@ -71,7 +79,12 @@ test('real public SDK consultation distinguishes loopback provider and native gu
     mode = 'length';
     await consult!.handle({ kind: 'question', question: '?' }, signal);
     expect(diagnostics.at(-1)).toMatchObject({ outcome: "answer", stopReason: "length", empty: false });
-    expect(JSON.stringify(manager.getEntries())).toBe(before);
+    const after = manager.getEntries();
+    expect(JSON.stringify(manager.buildSessionContext().messages)).toBe(visible);
+    expect(after.slice(0, first.length)).toEqual(first);
+    const appended = after.slice(first.length).filter(entry => !(entry.type === 'custom' && entry.customType === 'date-cwd-reminder'));
+    expect(appended.length).toBeGreaterThan(0);
+    expect([...new Set(appended.map(entry => entry.type))]).toEqual(['model_usage']);
     expect(JSON.stringify(diagnostics)).not.toContain(privatePayload);
     for (const payload of payloads) expect(payload.tools ?? []).toHaveLength(0);
     expect(session.isStreaming).toBe(false);

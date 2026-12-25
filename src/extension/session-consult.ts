@@ -43,7 +43,7 @@ export class SessionConsult {
         return { kind: "history", sessionId, throughEntryCount, entryIndex, offset, text, next };
       } catch { return error("unavailable"); }
     }
-    if (!this.ctx.runEphemeralTurn) return error("unsupported_host");
+    if (operation.kind !== "question" || !this.ctx.runEphemeralTurn) return error("unsupported_host");
     if (this.question) return error("unavailable");
     const controller = new AbortController();
     this.question = controller;
@@ -113,6 +113,10 @@ export class SessionConsult {
           "PermissionDeniedError", "RateLimitError", "AbortError", "TimeoutError"].includes(name) ? name : undefined;
         const networkCode = typeof network === "string" && ["ETIMEDOUT", "ECONNRESET", "ECONNREFUSED",
           "ENOTFOUND", "EAI_AGAIN", "ABORT_ERR", "ERR_ABORTED"].includes(network) ? network : undefined;
+        if (reason === "native-tools-required" || reason === "tool-history-incompatible") {
+          report({ outcome: "unsupported_host", stage, reason });
+          return error("unsupported_host");
+        }
         report({ outcome: code, stage, reason, errorType: knownName ?? (caught instanceof TypeError ? "TypeError" :
           caught instanceof RangeError ? "RangeError" : caught instanceof Error ? "Error" : "non-error"),
           ...(typeof status === "number" && Number.isInteger(status) && status >= 100 && status <= 599 ? { httpStatus: status } : {}),

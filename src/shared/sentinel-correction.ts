@@ -1,5 +1,11 @@
 import { z } from 'zod';
 
+export const automaticAnswerSchema = z.object({
+ kind: z.literal('prepare_automatic_answer'), toolCallId: z.string().min(1).max(512),
+ values: z.record(z.string().regex(/^[a-z][a-z0-9_]{0,63}$/), z.union([z.string().min(1).max(128), z.array(z.string().min(1).max(128)).min(1).max(4)])),
+ expiresAt: z.number().int().positive(),
+}).strict();
+
 export const sentinelCorrectionStatusSchema = z.enum(['context_admitted', 'expired', 'cancelled', 'unavailable', 'unsupported_host']);
 export const sentinelCorrectionRequestSchema = z.object({
   type: z.literal('sentinel_correction_request'), requestId: z.string().uuid(),

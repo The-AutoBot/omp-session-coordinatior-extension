@@ -596,6 +596,7 @@ export class SessionBusClient<TTimer> {
           inputReceiptAvailable: !!this.onInputReceipt && this.inputReceiptAvailable?.() === true,
 					interactiveRoot: this.interactiveRoot,
           sentinelCorrectionAvailable: this.interactiveRoot && !!this.onCorrection,
+          ...(this.interactiveRoot && this.onCorrection && this.onInspect ? { sentinelAutomaticAnswerAvailable: true } : {}),
 				});
 			} catch {
 				this.lastErrorCode = "registration-send-failed";
@@ -1044,6 +1045,7 @@ export class SessionBusClient<TTimer> {
 
   public async inspect(to: string, operation: InspectOperation, signal?: AbortSignal): Promise<InspectResult> {
     this.requireActiveCoordinator();
+    if (operation.kind === "prepare_automatic_answer") throw new SessionBusError("unsupported_host");
     if (signal?.aborted) throw new SessionBusError("cancelled");
     const requestId = crypto.randomUUID();
     const cancel = () => {

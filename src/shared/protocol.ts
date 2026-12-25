@@ -307,6 +307,7 @@ export const clientFrameSchema = z.discriminatedUnion("type", [
       interactiveRoot: z.boolean().optional(),
       sentinelInspectionAvailable: z.boolean().optional(),
       sentinelCorrectionAvailable: z.boolean().optional(),
+      sentinelAutomaticAnswerAvailable: z.boolean().optional(),
       managementProtocol: z.literal(1).optional(),
       allowSteer: z.boolean().optional(),
       inputRevision: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),

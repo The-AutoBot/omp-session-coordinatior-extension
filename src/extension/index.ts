@@ -1,5 +1,5 @@
 import { basename } from "node:path";
-import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, ToolResultEvent } from "@oh-my-pi/pi-coding-agent";
 import { SessionConsult } from "./session-consult";
 import { SentinelCorrection } from "./sentinel-correction";
 import type { SentinelCorrectionRequest } from "../shared/sentinel-correction";
@@ -140,6 +140,12 @@ class SessionBusRuntime {
     }
     return this.correction?.filter(messages) ?? messages.filter(message => !message ||
       typeof message !== "object" || !("customType" in message) || message.customType !== "sentinel:correction");
+  }
+  public observeSentinelAsk(toolCallId: string, ctx: ExtensionContext): void {
+    if (ctx.sessionManager === this.receiptContext?.sessionManager && isRootInteractive(ctx)) this.correction?.openAsk(toolCallId);
+  }
+  public markSentinelAnswer(event: ToolResultEvent, ctx: ExtensionContext) {
+    if (ctx.sessionManager === this.receiptContext?.sessionManager && isRootInteractive(ctx)) return this.correction?.markAnswer(event);
   }
   public invalidateConsultation(): void { this.consult?.invalidate(); }
 	private client: SessionBusClient<ExtensionTimer> | undefined;
@@ -350,7 +356,7 @@ class SessionBusRuntime {
         instanceId: configuration.value.session.instanceId,
       }));
     this.consult = consult;
-		const client = new SessionBusClient({
+		const client: SessionBusClient<ExtensionTimer> = new SessionBusClient({
 			allowSteer: configuration.value.allowSteer,
       ...(configuration.value.managementIdentity ? { managementIdentity: configuration.value.managementIdentity } : {}),
 			interactiveRoot: isRootInteractive(ctx),
@@ -362,7 +368,7 @@ class SessionBusRuntime {
       onVoiceCommand: command => this.nativeVoice.handle(command),
       onVoiceDisconnect: () => this.nativeVoice.close("closed"),
       onInputReceipt: request => this.nativeInputReceipt.handle(request),
-      onInspect: (operation, signal) => consult.handle(operation, signal),
+      onInspect: (operation, signal): Promise<InspectResult> => operation.kind === "prepare_automatic_answer" ? Promise.resolve(correction.prepareAnswer(operation, signal)) : consult.handle(operation, signal),
       ...(isRootInteractive(ctx) ? {
         onCorrection: (request: SentinelCorrectionRequest) => correction.request(request),
         onCorrectionCancel: (requestId: string) => correction.cancel(requestId),
@@ -402,7 +408,7 @@ class SessionBusRuntime {
 			onDiagnostic: diagnostic => this.logAutomaticCollab(
 				diagnostic.level, diagnostic.event, this.automaticCollabGeneration, diagnostic.fields),
 		});
-    const correction = new SentinelCorrection(this.pi, () => this.receiptContext === ctx &&
+    const correction: SentinelCorrection = new SentinelCorrection(this.pi, () => this.receiptContext === ctx &&
       this.client === client && client.getStatus().state === "registered" &&
       isRootInteractive(ctx) && this.managementInput.available && ctx.sessionManager.getSessionId() === configuration.value.session.sessionId,
       configuration.value.session.sessionId, configuration.value.session.instanceId,
@@ -1542,6 +1548,8 @@ export default function sessionBusExtension(pi: ExtensionAPI): void {
 			event.signal,
 		);
 	});
+  pi.on("tool_call", (event, ctx) => { if (event.toolName === "ask") runtime.observeSentinelAsk(event.toolCallId, ctx); });
+  pi.on("tool_result", (event, ctx) => runtime.markSentinelAnswer(event, ctx));
   pi.on("context", async (event, ctx) => {
     runtime.observeCollaborationInput(event.messages, ctx);
     return { messages: runtime.filterManagerContext(runtime.filterCorrectionContext(await runtime.filterVoiceContext(event.messages), ctx), ctx) };
