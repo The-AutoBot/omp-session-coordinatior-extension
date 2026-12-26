@@ -460,7 +460,8 @@ class SessionBusRuntime {
 		this.client = client;
     const target = { pcId: configuration.value.session.pcId, sessionId: configuration.value.session.sessionId, instanceId: configuration.value.session.instanceId };
     const manager = managedSessionIdentity(ctx);
-    if (!manager && isRootInteractive(ctx)) {
+    // A session that the app started has an identity too, but no managed agent.
+    if (!manager?.managedAgent && isRootInteractive(ctx)) {
       this.managerInstructionTarget = new ManagerInstructionTarget(this.pi, target,
         () => this.client === client && this.acceptsLifecycle(ctx) && client.getStatus().state === "registered",
         (actionId, outcome) => client.managerInstructionReceipt({ type: "manager_instruction_receipt", actionId, outcome }),

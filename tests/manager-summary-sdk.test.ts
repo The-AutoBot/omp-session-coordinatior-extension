@@ -115,7 +115,7 @@ test.each(['session-and-notification', 'notification-only', 'codex-recovery'])('
     expect(serialized).not.toContain('OUTSIDE_WINDOW_WORKER_MARKER');
     const payload = payloads[0] as { tools?: unknown[]; messages: unknown[] };
     expect(payload.tools ?? []).toHaveLength(0);
-    expect(manager.getEntries().some(entry => entry.type === 'custom_message' && entry.customType === 'manager:summary' && entry.content === 'Worker: updated its file.' && entry.display)).toBe(true);
+    expect(manager.getEntries().some(entry => entry.type === 'custom_message' && entry.customType === 'manager:summary' && entry.content === `Worker: updated its file.${mode === 'notification-only' ? '\n\nNot fully read: the session list.' : ''}` && entry.display)).toBe(true);
     expect(session.isStreaming).toBe(false);
     console.log('MANAGER_SUMMARY_SDK_PROOF=passed');
   } finally { timer?.close(); await session.dispose(); globalThis.fetch = originalFetch; await server.stop(true); }
