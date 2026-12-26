@@ -74,7 +74,7 @@ export class ManagedSessionBridge {
     } catch {}
   }
   private constructor(private readonly pi: ExtensionAPI, private readonly launchId: string,
-    private readonly control: string, private readonly sessions: string,
+    private readonly control: string, private readonly sessions: string | undefined,
     private readonly role: "session" | "sentinel" | "manager", private readonly managerId?: string) {}
 
   static create(pi: ExtensionAPI): ManagedSessionBridge | undefined {
@@ -83,8 +83,9 @@ export class ManagedSessionBridge {
     try {
       const nonce = uuid.parse(process.env.OMP_PC_RUNTIME_LAUNCH_ID);
       const control = plainPath(process.env.OMP_PC_RUNTIME_CONTROL_DIRECTORY ?? "");
-      const sessions = plainPath(process.env.OMP_PC_RUNTIME_SESSION_DIRECTORY ?? "");
-      if (!lstatSync(control).isDirectory() || !lstatSync(sessions).isDirectory() || control === sessions || within(control, sessions) || within(sessions, control)) return;
+      const terminal = role === "session" && process.env.OMP_PC_RUNTIME_PROJECT_TERMINAL === "1";
+      const sessions = terminal ? undefined : plainPath(process.env.OMP_PC_RUNTIME_SESSION_DIRECTORY ?? "");
+      if (!lstatSync(control).isDirectory() || (sessions && (!lstatSync(sessions).isDirectory() || control === sessions || within(control, sessions) || within(sessions, control)))) return;
       const managerId = role === "manager" ? uuid.parse(process.env.OMP_PC_RUNTIME_MANAGER_ID) : undefined;
       return new ManagedSessionBridge(pi, nonce, control, sessions, role, managerId);
     } catch { return; }
@@ -97,14 +98,14 @@ export class ManagedSessionBridge {
       const sessionId = ctx.sessionManager.getSessionId();
       if (this.binding && (this.binding.sessionId !== sessionId ||
         this.binding.ctx.sessionManager !== ctx.sessionManager ||
-        !file || relative(this.binding.sessionFile, resolve(file)) !== "")) {
+        !file || relative(this.binding.sessionFile, this.sessions ? resolve(file) : realpathSync(file)) !== "")) {
         this.binding = undefined;
         this.unpublish();
       }
       if (!file) return;
-      if (!within(this.sessions, resolve(file))) { this.fence(); return; }
-      const sessionFile = plainPath(file);
-      if (!within(this.sessions, sessionFile) || !lstatSync(sessionFile).isFile()) { this.fence(); return; }
+      if (this.sessions && !within(this.sessions, resolve(file))) { this.fence(); return; }
+      const sessionFile = this.sessions ? plainPath(file) : realpathSync(file);
+      if ((this.sessions && !within(this.sessions, sessionFile)) || !lstatSync(sessionFile).isFile()) { this.fence(); return; }
       if (!this.binding) {
         // The public native manager must point at a real journal, not a synthesized
         // descriptor or a new path that has not yet been durably materialized.
@@ -137,7 +138,7 @@ export class ManagedSessionBridge {
 
   install(): void {
     const command = this.role === "sentinel" ? "sentinel-bootstrap" : this.role === "manager" ? "manager-bootstrap" : "runtime-bootstrap";
-    this.pi.registerCommand(command, {
+    if (this.sessions) this.pi.registerCommand(command, {
       description: "Initialize the first owned native journal.",
       handler: async (_args, ctx) => {
         // Only the runtime's first blank positional launch may materialize a session.
@@ -177,7 +178,12 @@ export class ManagedSessionBridge {
         }
       },
     });
-    const bind = (_event: unknown, ctx: ExtensionContext) => {
+    const bind = async (_event: unknown, ctx: ExtensionContext) => {
+      if (!this.sessions && !this.fenced && ctx.mode === "tui" && ctx.hasUI && !isSubagent(ctx)) {
+        // A terminal session uses the ordinary profile. Materialize its blank
+        // journal through OMP rather than supplying a positional startup prompt.
+        await ctx.sessionManager.ensureOnDisk();
+      }
       if (!this.identity(ctx)) return;
       this.publish();
       if (!this.watcher) {
@@ -191,9 +197,7 @@ export class ManagedSessionBridge {
       this.scan();
     };
     this.pi.on("session_start", bind);
-    this.pi.on("session_switch", (event, ctx) => {
-      bind(event, ctx);
-    });
+    this.pi.on("session_switch", bind);
     this.pi.on("session_branch", bind);
     this.pi.on("before_agent_start", (event, ctx) => {
       if (this.role === "session" || !this.identity(ctx)) return;
@@ -215,7 +219,7 @@ export class ManagedSessionBridge {
   private canBootstrapFile(file: string): boolean {
     try {
       const parent = plainPath(dirname(file));
-      return !existsSync(file) && within(this.sessions, resolve(file)) &&
+      return !!this.sessions && !existsSync(file) && within(this.sessions, resolve(file)) &&
         (parent === this.sessions || within(this.sessions, parent));
     } catch { return false; }
   }
@@ -235,7 +239,7 @@ export class ManagedSessionBridge {
       const file = binding.ctx.sessionManager.getSessionFile();
       return !this.fenced && this.binding === binding && binding.ctx.mode === "tui" && binding.ctx.hasUI &&
         binding.ctx.sessionManager.getSessionId() === binding.sessionId && file !== undefined &&
-        plainPath(file) === binding.sessionFile && plainPath(this.control) === this.control;
+        (this.sessions ? plainPath(file) : realpathSync(file)) === binding.sessionFile && plainPath(this.control) === this.control;
     } catch { return false; }
   }
   private write(name: string, value: unknown): void {
