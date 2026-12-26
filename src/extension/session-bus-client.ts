@@ -76,6 +76,7 @@ export interface SessionBusClientOptions<TTimer> {
 	allowSteer: boolean;
 	interactiveRoot?: boolean;
   managementIdentity?: { managerId: string; launchId: string };
+  scheduleRunId?: string;
 	timers: ManagedTimers<TTimer>;
 	onInboundMessage(message: AgentMessage): void | Promise<void>;
   onVoiceCommand?(command: VoiceHostCommand): void;
@@ -255,6 +256,7 @@ export class SessionBusClient<TTimer> {
   private inputRevision = 0;
   private pendingToolApproval = false;
   private readonly managementIdentity: SessionBusClientOptions<TTimer>["managementIdentity"];
+  private readonly scheduleRunId: string | undefined;
 	private automaticCollabDiagnostic: AutomaticCollabDiagnostic | undefined;
 	private terminalNotifications = new Map<string, PendingTerminalNotification>();
 	private room: SessionRoom | null = null;
@@ -273,6 +275,7 @@ export class SessionBusClient<TTimer> {
 	public constructor(options: SessionBusClientOptions<TTimer>) {
 		this.allowSteer = options.allowSteer;
     this.managementIdentity = options.managementIdentity;
+    this.scheduleRunId = options.scheduleRunId;
 		this.interactiveRoot = options.interactiveRoot === true;
 		this.onInboundMessage = options.onInboundMessage;
 		this.onOptionalQuestionDelivery = options.onOptionalQuestionDelivery;
@@ -641,6 +644,7 @@ export class SessionBusClient<TTimer> {
           inputRevision: this.inputRevision,
           pendingToolApproval: this.pendingToolApproval,
           ...this.managementIdentity,
+          ...(this.scheduleRunId ? { scheduleRunId: this.scheduleRunId } : {}),
           inputReceiptAvailable: !!this.onInputReceipt && this.inputReceiptAvailable?.() === true,
 					interactiveRoot: this.interactiveRoot,
           sentinelCorrectionAvailable: this.interactiveRoot && !!this.onCorrection,

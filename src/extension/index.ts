@@ -1,4 +1,5 @@
-import { basename } from "node:path";
+import { basename, isAbsolute, join } from "node:path";
+import { renameSync, writeFileSync } from "node:fs";
 import type { ExtensionAPI, ExtensionContext, ToolResultEvent } from "@oh-my-pi/pi-coding-agent";
 import { SessionConsult } from "./session-consult";
 import { SentinelCorrection } from "./sentinel-correction";
@@ -381,10 +382,12 @@ class SessionBusRuntime {
         instanceId: configuration.value.session.instanceId,
       }));
     this.consult = consult;
+    const scheduled = scheduledRun(ctx);
 		const client: SessionBusClient<ExtensionTimer> = new SessionBusClient({
 			allowSteer: configuration.value.allowSteer,
       ...(configuration.value.managementIdentity ? { managementIdentity: configuration.value.managementIdentity } : {}),
-			interactiveRoot: isRootInteractive(ctx),
+      ...(scheduled ? { scheduleRunId: scheduled.runId } : {}),
+			interactiveRoot: isRootInteractive(ctx) || scheduled !== null,
 			session: configuration.value.session,
 			machineKey: configuration.value.machineKey,
 			url: configuration.value.url,
@@ -415,6 +418,14 @@ class SessionBusRuntime {
             this.managerOwnerTurn?.clear();
           }
           if (status.state === "registered") {
+            if (scheduled) {
+              try {
+                const file = join(scheduled.root, "registration.json");
+                const temporary = join(scheduled.root, `registration-${configuration.value.session.instanceId}.tmp`);
+                writeFileSync(temporary, JSON.stringify({ runId: scheduled.runId, sessionId: configuration.value.session.sessionId }), { mode: 0o600 });
+                renameSync(temporary, file);
+              } catch { /* Missing registration receipt keeps the host from sending its prompt. */ }
+            }
             this.optionalQuestionSession(ctx)?.bind();
             attachManagerProof(challenge => {
               const sent = client.managerProof({ type: "manager_bind_proof", challengeId: challenge.challengeId, connectionId: challenge.connectionId, nonce: challenge.nonce });
@@ -1327,7 +1338,8 @@ class SessionBusRuntime {
 
   public publishReport(ctx: ExtensionContext, report: ReportPublish) {
     if (!this.acceptsLifecycle(ctx) || !this.client) throw new SessionBusError("not-registered");
-    return this.client.publishReport(report);
+    const scheduled = scheduledRun(ctx);
+    return this.client.publishReport(scheduled ? { ...report, scheduleRunId: scheduled.runId } : report);
   }
 
 	private requireClient(): SessionBusClient<ExtensionTimer> {
@@ -1643,7 +1655,7 @@ function startRuntimeAndRecoverAutomaticRoom(ctx: ExtensionContext, runtime: Ses
 		if (ctx.hasUI) ctx.ui.notify("Session bus not configured. Use /session-connect <https-dashboard-url> to pair this PC.", "info");
 		return;
 	}
-	if (ctx.mode === "tui") runtime.startAutomaticCollab(ctx);
+	if (ctx.mode === "tui" || scheduledRun(ctx)) runtime.startAutomaticCollab(ctx);
 }
 
 function loadRuntimeConfiguration(ctx: ExtensionContext, candidate?: DeviceCredentials): ConfigurationResult {
@@ -1845,8 +1857,16 @@ function isRootInteractive(ctx: ExtensionContext): boolean {
 	return ctx.mode === "tui" && ctx.hasUI;
 }
 
+function scheduledRun(ctx: ExtensionContext) {
+  const runId = process.env.OMP_PC_SCHEDULE_RUN;
+  const root = process.env.OMP_PC_SCHEDULE_ROOT;
+  return ctx.mode === "rpc" && !ctx.sessionManager.getHeader()?.parentSession && runId && root &&
+    /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(runId) && isAbsolute(root) && basename(root) === runId
+    ? { runId, root } : null;
+}
+
 function isEligibleSession(ctx: ExtensionContext): boolean {
-	return isRootInteractive(ctx) ||
+	return isRootInteractive(ctx) || scheduledRun(ctx) !== null ||
 		(ctx.mode === "rpc" && !ctx.hasUI &&
 			(process.env.OMP_SESSION_BUS_ROLE ?? "participant") === "participant");
 }

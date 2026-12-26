@@ -320,6 +320,7 @@ export const clientFrameSchema = z.discriminatedUnion("type", [
       pendingToolApproval: z.boolean().optional(),
       managerId: z.string().uuid().optional(),
       launchId: z.string().uuid().optional(),
+      scheduleRunId: z.string().uuid().optional(),
     })
     .strict().superRefine((value, ctx) => {
       if (value.managementProtocol === 1 && (value.allowSteer === undefined || value.inputRevision === undefined || value.pendingToolApproval === undefined))

@@ -17,7 +17,7 @@ export function installReportsTool(pi: ExtensionAPI, publish: (ctx: ExtensionCon
   pi.registerTool({
     name: "publish_report",
     label: "Publish Report",
-    description: "Save a report for the PC owner in the coordinator's Reports page. Supply a title and Markdown body (up to 64 KiB UTF-8), and optionally tags and the schedule run ID provided by the scheduler. If the outcome is unknown, retry the same content using the returned reportId. Do not include credentials or secrets.",
+    description: "Save a report for the PC owner in the coordinator's Reports page. Supply a title and Markdown body (up to 64 KiB UTF-8), and optionally tags. Scheduled runs link their reports automatically. If the outcome is unknown, retry the same content using the returned reportId. Do not include credentials or secrets.",
     parameters: pi.arktype({ title: "string", body: "string", "tags?": "string[]", "scheduleRunId?": "string", "reportId?": "string" }),
     approval: () => "write",
     async execute(_toolCallId, { reportId = crypto.randomUUID(), ...input }, signal, _onUpdate, ctx) {
