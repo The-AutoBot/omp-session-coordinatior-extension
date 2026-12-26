@@ -185,6 +185,9 @@ export class SessionBusClient<TTimer> {
   private managerPending = new Map<string, { resolve: (result: ManagerResult) => void; cancel: () => void }>();
   private managerConnectionId: string | undefined;
   private managerInstructionVersion: 1 | undefined;
+  private sentinelAutomaticAnswerVersion: 1 | undefined;
+  private optionalQuestionVersion: 1 | undefined;
+  private reportPublishVersion: 1 | undefined;
   public managementConnectionId() { return this.registered ? this.managerConnectionId : undefined; }
   public managerProof(proof: z.infer<typeof managerBindProofSchema>): boolean {
     if (!this.registered || proof.connectionId !== this.managerConnectionId) return false;
@@ -294,11 +297,12 @@ export class SessionBusClient<TTimer> {
 		this.session = options.session;
 		this.timers = options.timers;
 		this.machineKey = options.machineKey;
-    if (this.interactiveRoot && options.onManagerInstruction) {
-      const url = new URL(options.url);
-      url.searchParams.set("managerInstructions", "1");
-      this.url = url.href;
-    } else this.url = options.url;
+    const url = new URL(options.url);
+    if (this.interactiveRoot && options.onManagerInstruction) url.searchParams.set("managerInstructions", "1");
+    if (this.interactiveRoot && this.onCorrection && this.onInspect) url.searchParams.set("sentinelAutomaticAnswer", "1");
+    url.searchParams.set("optionalQuestions", "1");
+    url.searchParams.set("reportPublish", "1");
+    this.url = url.href;
 	}
 
 	public start(): void {
@@ -535,6 +539,7 @@ export class SessionBusClient<TTimer> {
   }
 
   public async publishReport(report: ReportPublish): Promise<ReportPublishResult> {
+    if (!this.registered || this.reportPublishVersion !== 1) throw new SessionBusError("unsupported_host");
     const requestId = crypto.randomUUID();
     const { result } = await this.request(requestId, { type: "report_publish", requestId, report }, "report_result");
     if (result.status === "saved" && (result.report.id !== report.id || result.report.pcId !== this.session.pcId)) {
@@ -544,6 +549,7 @@ export class SessionBusClient<TTimer> {
   }
 
   public async optionalQuestion(journalId: string, command: OptionalQuestionCommand): Promise<OptionalQuestionResult> {
+    if (!this.registered || this.optionalQuestionVersion !== 1) return { status: "refused", reason: "unavailable" };
     const requestId = crypto.randomUUID();
     const { result } = await this.request(requestId, { type: "optional_question", requestId, journalId, command }, "optional_question_result");
     if (result.status !== "refused" && result.id !== command.id) throw new SessionBusError("invalid-server-frame");
@@ -551,13 +557,13 @@ export class SessionBusClient<TTimer> {
   }
 
   public bindOptionalQuestions(journalId: string): void {
-    if (!this.registered) return;
+    if (!this.registered || this.optionalQuestionVersion !== 1) return;
     try { this.sendFrame({ type: "optional_question_bind", journalId }); }
     catch { this.closeCurrentSocket(); }
   }
 
   public optionalQuestionReceipt(frame: OptionalQuestionReceipt): void {
-    if (!this.registered) return;
+    if (!this.registered || this.optionalQuestionVersion !== 1) return;
     try { this.sendFrame(frame); }
     catch { this.closeCurrentSocket(); }
   }
@@ -648,7 +654,6 @@ export class SessionBusClient<TTimer> {
           inputReceiptAvailable: !!this.onInputReceipt && this.inputReceiptAvailable?.() === true,
 					interactiveRoot: this.interactiveRoot,
           sentinelCorrectionAvailable: this.interactiveRoot && !!this.onCorrection,
-          ...(this.interactiveRoot && this.onCorrection && this.onInspect ? { sentinelAutomaticAnswerAvailable: true } : {}),
 				});
 			} catch {
 				this.lastErrorCode = "registration-send-failed";
@@ -793,7 +798,7 @@ export class SessionBusClient<TTimer> {
         this.inspections.get(frame.requestId)?.abort();
         return;
       case "session_inspect_request": {
-        if (!this.registered) return;
+        if (!this.registered || (frame.operation.kind === "prepare_automatic_answer" && this.sentinelAutomaticAnswerVersion !== 1)) return;
         const socket = this.socket;
         const controller = new AbortController();
         if (this.inspections.has(frame.requestId)) return;
@@ -817,6 +822,9 @@ export class SessionBusClient<TTimer> {
 				this.registered = true;
         this.managerConnectionId = frame.managementConnectionId;
         this.managerInstructionVersion = frame.managerInstructionVersion;
+        this.sentinelAutomaticAnswerVersion = frame.sentinelAutomaticAnswerVersion;
+        this.optionalQuestionVersion = frame.optionalQuestionVersion;
+        this.reportPublishVersion = frame.reportPublishVersion;
 				this.activeCoordinator = frame.coordinator;
 				this.reconnectAttempt = 0;
 				this.lastErrorCode = undefined;
@@ -837,7 +845,7 @@ export class SessionBusClient<TTimer> {
 				this.resolvePending(frame);
 				return;
       case "optional_question_delivery":
-        if (this.registered) this.onOptionalQuestionDelivery?.(frame);
+        if (this.registered && this.optionalQuestionVersion === 1) this.onOptionalQuestionDelivery?.(frame);
         return;
 			case "message":
 				void this.handleInboundMessage(frame.message);

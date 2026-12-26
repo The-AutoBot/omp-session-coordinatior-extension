@@ -19,7 +19,7 @@ export function parseManagerInstruction(text: string) {
   if (!match || match[1]!.length > 400 || !match[2]!.trim()) return null;
   return { selector: match[1]!, text: match[2]!.trim() };
 }
-const refusalReason = z.enum(["owner_request_required", "request_used", "no_match", "ambiguous", "not_authorized", "offline", "closed", "replaced", "activation_required", "expired", "busy"]);
+const refusalReason = z.enum(["owner_request_required", "request_used", "no_match", "ambiguous", "not_authorized", "offline", "closed", "replaced", "activation_required", "expired", "busy", "send_from_app"]);
 export const managerInstructionOutcomeSchema = z.discriminatedUnion("status", [
   z.object({ status: z.literal("delivered") }).strict(),
   z.object({ status: z.literal("waiting") }).strict(),

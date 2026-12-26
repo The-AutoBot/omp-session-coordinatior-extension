@@ -313,7 +313,6 @@ export const clientFrameSchema = z.discriminatedUnion("type", [
       interactiveRoot: z.boolean().optional(),
       sentinelInspectionAvailable: z.boolean().optional(),
       sentinelCorrectionAvailable: z.boolean().optional(),
-      sentinelAutomaticAnswerAvailable: z.boolean().optional(),
       managementProtocol: z.literal(1).optional(),
       allowSteer: z.boolean().optional(),
       inputRevision: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
@@ -386,6 +385,9 @@ export const serverFrameSchema = z.discriminatedUnion("type", [
       coordinator: z.boolean(),
       managementConnectionId: z.string().uuid().optional(),
       managerInstructionVersion: z.literal(1).optional(),
+      sentinelAutomaticAnswerVersion: z.literal(1).optional(),
+      optionalQuestionVersion: z.literal(1).optional(),
+      reportPublishVersion: z.literal(1).optional(),
     })
     .strict(),
   z.object({ type: z.literal("sessions"), requestId: z.string().uuid(), sessions: z.array(sessionDescriptorSchema) }),

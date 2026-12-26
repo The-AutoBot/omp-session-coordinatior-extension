@@ -21,6 +21,7 @@ const refusalText = {
   no_match: 'No matching session you can access. Name the session or its PC.',
   ambiguous: 'More than one session matches. Confirm one by submitting a new instruction with its session ID and PC.',
   not_authorized: 'You no longer have access to that PC.',
+  send_from_app: 'Send this instruction from the app.',
   offline: 'That PC is offline.',
   closed: 'That session is closed or disconnected.',
   replaced: 'That session was replaced. Select the current session and send a new request.',
