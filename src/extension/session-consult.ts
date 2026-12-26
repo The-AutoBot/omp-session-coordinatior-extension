@@ -1,11 +1,13 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent";
-import type { InspectOperation, InspectResult } from "../shared/session-consult";
+import type { HostInspectOperation, HostInspectResult, InspectOperation, InspectResult } from "../shared/session-consult";
+import { WINDOW_PAGE_CHARS, isConversation, readableRow, rowTime, type WindowOperation } from "../shared/session-window";
 
 /** Bound to one captured host context; consultation never writes to the main conversation. */
 export class SessionConsult {
   private question: AbortController | undefined;
-  private journal: readonly string[] | undefined;
+  /** Identity of the captured rows and a digest of the row served last. No row text is kept. */
+  private journal: { ids: readonly string[]; index: number; digest: string } | undefined;
   public constructor(
     private readonly ctx: ExtensionContext, private readonly current: () => boolean,
     private readonly diagnose?: (fields: Readonly<Record<string, string | number | boolean>>) => void,
@@ -13,29 +15,35 @@ export class SessionConsult {
 
   public invalidate(): void { this.question?.abort(); }
 
-  public async handle(operation: InspectOperation, signal: AbortSignal): Promise<InspectResult> {
+  public handle(operation: InspectOperation, signal: AbortSignal): Promise<InspectResult>;
+  public handle(operation: HostInspectOperation, signal: AbortSignal): Promise<HostInspectResult>;
+  public async handle(operation: HostInspectOperation, signal: AbortSignal): Promise<HostInspectResult> {
     const error = (code: Extract<InspectResult, { kind: "error" }>["code"]): InspectResult => ({ kind: "error", code });
     const valid = () => !signal.aborted && this.current();
     if (!valid()) return error(signal.aborted ? "cancelled" : "unavailable");
     const sessionId = this.ctx.sessionManager.getSessionId();
+    if (operation.kind === "window") {
+      if (typeof this.ctx.sessionManager.getEntries !== "function") return error("unsupported_host");
+      try { return this.window(operation, sessionId) ?? error("invalid_cursor"); }
+      catch { return error("unavailable"); }
+    }
     if (operation.kind === "history") {
       if (typeof this.ctx.sessionManager.getEntries !== "function") return error("unsupported_host");
       try {
         const entries = this.ctx.sessionManager.getEntries();
         const throughEntryCount = operation.throughEntryCount ?? entries.length;
         const { entryIndex, offset } = operation;
-        if (operation.throughEntryCount === undefined) {
-          this.journal = entries.map(entry => createHash("sha256").update(JSON.stringify(entry)).digest("hex"));
-        }
-        else if (!this.journal || this.journal.length < throughEntryCount) return error("invalid_cursor");
-        else for (let index = 0; index < throughEntryCount; index++) {
-          if (this.journal[index] !== createHash("sha256").update(JSON.stringify(entries[index])).digest("hex")) return error("invalid_cursor");
-        }
-        if (throughEntryCount > entries.length || entryIndex >= throughEntryCount &&
-            !(throughEntryCount === 0 && entryIndex === 0 && offset === 0)) return error("invalid_cursor");
+        if (operation.throughEntryCount === undefined) this.journal = { ids: entries.map(entry => entry.id), index: -1, digest: "" };
+        const journal = this.journal;
+        if (!journal || journal.ids.length < throughEntryCount || throughEntryCount > entries.length ||
+            entryIndex >= throughEntryCount && !(throughEntryCount === 0 && entryIndex === 0 && offset === 0)) return error("invalid_cursor");
+        for (let index = 0; index < throughEntryCount; index++) if (journal.ids[index] !== entries[index]!.id) return error("invalid_cursor");
         if (throughEntryCount === 0) return { kind: "history", sessionId, throughEntryCount, entryIndex, offset, text: "", next: null };
         const serialized = JSON.stringify(entries[entryIndex]);
         if (typeof serialized !== "string" || offset >= serialized.length) return error("invalid_cursor");
+        const digest = createHash("sha256").update(serialized).digest("hex");
+        if (journal.index === entryIndex && journal.digest !== digest) return error("invalid_cursor");
+        journal.index = entryIndex; journal.digest = digest;
         const text = serialized.slice(offset, offset + 32_000);
         const next = offset + text.length < serialized.length ? { entryIndex, offset: offset + text.length }
           : entryIndex + 1 < throughEntryCount ? { entryIndex: entryIndex + 1, offset: 0 } : null;
@@ -131,4 +139,28 @@ export class SessionConsult {
     }
   }
 
+  /** Times cost little, so every row is dated and none can hide behind a late one. Only rows in the window are read. */
+  private window({ from, to, limit, before }: WindowOperation, sessionId: string): HostInspectResult | undefined {
+    const entries = this.ctx.sessionManager.getEntries();
+    const end = before === undefined ? entries.length : entries.findLastIndex(entry => entry.id === before);
+    if (end < 0) return undefined;
+    const rows: { at: number; text: string }[] = [];
+    let characters = 0, partial = false, last = "", next: string | null = null;
+    for (let index = end - 1; index >= 0; index--) {
+      const entry = entries[index]!;
+      if (!isConversation(entry.type)) continue;
+      const at = rowTime(entry);
+      if (Number.isNaN(at)) { partial = true; continue; }
+      if (at < from || at >= to) continue;
+      const { text, clipped } = readableRow(entry);
+      if (!text) continue;
+      if (rows.length === limit || characters + text.length > WINDOW_PAGE_CHARS) { next = last; break; }
+      characters += text.length;
+      partial ||= clipped;
+      rows.push({ at, text });
+      last = entry.id;
+    }
+    rows.sort((a, b) => a.at - b.at);
+    return { kind: "window", sessionId, rows, before: next, partial };
+  }
 }

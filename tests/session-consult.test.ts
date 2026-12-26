@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { SessionConsult } from "../src/extension/session-consult";
-import { inspectClientRequestSchema, inspectResultSchema } from "../src/shared/session-consult";
+import { hostInspectResultSchema, inspectClientRequestSchema, inspectResultSchema } from "../src/shared/session-consult";
 
 function fixture(entries: unknown[] = [], runEphemeralTurn?: ExtensionContext["runEphemeralTurn"]) {
   let current = true;
@@ -40,6 +40,29 @@ describe("detached session consultation", () => {
     expect(await f.consult.handle({ kind: "history", entryIndex: 0, offset: 0, throughEntryCount: 1 }, signal)).toEqual({ kind: "error", code: "invalid_cursor" });
     f.change();
     expect(await f.consult.handle({ kind: "history", entryIndex: 0, offset: 0 }, signal)).toEqual({ kind: "error", code: "unavailable" });
+  });
+
+  test("a window read dates every row, reads only rows in the window and pages by row ID", async () => {
+    let served = 0;
+    const row = (id: number, at: number, extra: object = { type: "message", message: { role: "user", content: `row ${id}` } }) =>
+      ({ id: String(id), timestamp: new Date(at).toISOString(), ...extra });
+    const old = (id: number) => Object.defineProperty(row(id, 10, { type: "message" }), "message", { enumerable: true, get() { served++; return { role: "user", content: "old" }; } });
+    const f = fixture([row(1, 1000), ...Array.from({ length: 50 }, (_, index) => old(100 + index)), row(2, 1001),
+      row(3, 1002, { type: "model_usage" }), row(4, 1003, { type: "custom_message", customType: "nudge", content: "hidden", display: false }), row(5, 2000)]);
+    const window = { kind: "window" as const, from: 1000, to: 2000, limit: 1 };
+    const first = await f.consult.handle(window, signal);
+    expect(first).toEqual({ kind: "window", sessionId: "target", rows: [{ at: 1001, text: "user: row 2" }], before: "2", partial: false });
+    f.entries.push(row(6, 1500));
+    expect(await f.consult.handle({ ...window, before: "2" }, signal)).toEqual({ kind: "window", sessionId: "target", rows: [{ at: 1000, text: "user: row 1" }], before: null, partial: false });
+    expect(served).toBe(0);
+    expect(await f.consult.handle({ ...window, before: "gone" }, signal)).toEqual({ kind: "error", code: "invalid_cursor" });
+    const long = fixture(Array.from({ length: 40 }, (_, index) => row(index, 1000, { type: "message", message: { role: "user", content: [{ type: "text", text: "a".repeat(9000) }, { type: "text", text: "b".repeat(9000) }] } })));
+    const page = await long.consult.handle({ ...window, limit: 100 }, signal);
+    if (page.kind !== "window") throw Error("Missing window");
+    expect(page.partial).toBe(true);
+    expect(page.before).not.toBeNull();
+    expect(hostInspectResultSchema.safeParse(page).success).toBe(true);
+    expect(page.rows.reduce((total, item) => total + item.text.length, 0)).toBeLessThanOrEqual(64_000);
   });
 
   test("questions use native tools:false and streaming cap aborts inference", async () => {
@@ -170,5 +193,6 @@ describe("detached session consultation", () => {
     }
     expect(inspectResultSchema.safeParse({kind:"intervention",sessionId:"target",delivered:true}).success).toBe(false);
     expect(inspectClientRequestSchema.safeParse({...request,operation:{kind:"snapshot"}}).success).toBe(false);
+    expect(inspectClientRequestSchema.safeParse({...request,operation:{kind:"window",from:0,to:1,limit:1}}).success).toBe(false);
   });
 });

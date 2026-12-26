@@ -1,10 +1,10 @@
 import { test, expect } from 'bun:test';
 import type { ExtensionAPI, ExtensionContext } from '@oh-my-pi/pi-coding-agent';
-import { installSessionManager, ManagerInstructionSender, ManagerSummaryTimer, MANAGER_REVIEW_MS } from '../src/extension/session-manager';
+import { fitWindow, installSessionManager, ManagerInstructionSender, ManagerSummaryTimer, MANAGER_REVIEW_MS } from '../src/extension/session-manager';
 import { managerOperationSchema, type ManagerOperation, type ManagerResult } from '../src/shared/manager';
 
 type ListedSession = { target: { pcId: string; sessionId: string; instanceId: string }; name: string; online: boolean; observedAt: number };
-function fixture(options: { entries?: unknown[]; changes?: boolean; changesOnlyThrough?: number; partial?: boolean; unknown?: boolean; notifications?: boolean; listUnavailable?: boolean; inboxUnavailable?: boolean; notificationAt?: number; replies?: (string | Error)[]; sessions?: ListedSession[]; entryChars?: (sessionId: string) => number } = {}) {
+function fixture(options: { entries?: unknown[]; changes?: boolean; changesOnlyThrough?: number; partial?: boolean; unknown?: boolean; notifications?: boolean; listUnavailable?: boolean; inboxUnavailable?: boolean; notificationAt?: number; replies?: (string | Error)[]; sessions?: ListedSession[]; entryChars?: (sessionId: string) => number; onList?: (calls: number) => void } = {}) {
   const managerId = crypto.randomUUID(), instanceId = crypto.randomUUID();
   const target = { pcId: 'owned', sessionId: 'worker', instanceId: crypto.randomUUID() };
   let now = MANAGER_REVIEW_MS * 2, busy = false, pending = false, current = true;
@@ -36,8 +36,9 @@ function fixture(options: { entries?: unknown[]; changes?: boolean; changesOnlyT
     }
     if (operation.kind === 'list') {
       if (options.listUnavailable) return { ok: false, code: 'runtime_unavailable' };
-      const items = options.sessions ?? [{ target, name: 'Worker', online: true, observedAt: now }], start = Number(operation.cursor ?? 0);
-      return { ok: true, value: { kind: 'list', page: { items: items.slice(start, start + 100), total: items.length, nextCursor: start + 100 < items.length ? String(start + 100) : null } } } as ManagerResult;
+      const items = options.sessions ?? [{ target, name: 'Worker', online: true, observedAt: now }], start = Number(operation.cursor ?? 0), page = items.slice(start, start + 100), total = items.length;
+      options.onList?.(operations.filter(item => item.kind === 'list').length);
+      return { ok: true, value: { kind: 'list', page: { items: page, total, nextCursor: start + 100 < total ? String(start + 100) : null } } } as ManagerResult;
     }
     if (operation.kind === 'changes' && options.sessions) {
       const session = options.sessions.find(item => item.target.instanceId === operation.target.instanceId)!;
@@ -312,7 +313,7 @@ const instructed = (value: Omit<Extract<Extract<ManagerResult, { ok: true }>['va
 test('an owner message is delivered once without a model turn and keeps its receipt in context', async () => {
   const f = sender(async () => instructed({ outcome: { status: 'delivered' } }));
   const inputId = crypto.randomUUID();
-  f.source.send({ inputId, text: 'Tell worker to run', expiresAt: Date.now() + 1000 });
+  f.source.receive({ inputId, text: 'Tell worker to run', expiresAt: Date.now() + 1000 });
   await f.flush();
   expect(f.operations).toEqual([{ kind: 'instruct', inputId }]);
   expect(f.rows).toEqual([
@@ -324,19 +325,63 @@ test('an owner message is delivered once without a model turn and keeps its rece
 test('several matches show the candidates to choose from', async () => {
   const f = sender(async () => instructed({ outcome: { status: 'refused', reason: 'ambiguous' }, candidates: [
     { pc: 'GAK-Laptop', pcId: 'pc-1', name: 'First', sessionId: 'one', online: true }, { pc: 'GAK-Laptop', pcId: 'pc-1', name: 'Second', sessionId: 'two', online: true }] }));
-  f.source.send({ inputId: crypto.randomUUID(), text: 'Tell the session on GAK-Laptop to run', expiresAt: Date.now() + 1000 });
+  f.source.receive({ inputId: crypto.randomUUID(), text: 'Tell the session on GAK-Laptop to run', expiresAt: Date.now() + 1000 });
   await f.flush();
   expect(f.rows[1]!.content).toContain('Refused. More than one session matches.');
   expect(f.rows[1]!.content).toContain('GAK-Laptop: First (online). Use “Tell one on pc-1 to …”');
   expect(f.rows[1]!.content).toContain('GAK-Laptop: Second (online). Use “Tell two on pc-1 to …”');
 });
 
-test('an expired owner message is shown as refused and never requested', async () => {
-  const f = sender(async () => { throw Error('must not be requested'); });
-  f.source.send({ inputId: crypto.randomUUID(), text: 'Tell worker to run', expiresAt: Date.now() });
+test('an expired or replayed owner frame changes nothing: a newer request goes on and no row is added', async () => {
+  const pending = Promise.withResolvers<ManagerResult>();
+  const old = { inputId: crypto.randomUUID(), text: 'Tell worker to do one', expiresAt: Date.now() + 1000 };
+  const f = sender(async operation => operation.kind === 'instruct' && operation.inputId === old.inputId ? instructed({ outcome: { status: 'delivered' } }) : pending.promise);
+  f.source.receive(old);
   await f.flush();
-  expect(f.operations).toEqual([]);
+  f.source.receive({ inputId: crypto.randomUUID(), text: 'Tell worker to do two', expiresAt: Date.now() + 1000 });
+  await f.flush();
+  f.source.receive(old);
+  f.source.receive({ inputId: crypto.randomUUID(), text: 'Tell worker to do three', expiresAt: Date.now() });
+  await f.flush();
+  pending.resolve(instructed({ outcome: { status: 'delivered' } }));
+  await f.flush();
+  expect(f.operations).toHaveLength(2);
+  const receipt = 'Delivered to the session. This does not mean the work is complete.';
+  expect(f.rows.map(row => row.content)).toEqual(['Tell worker to do one', receipt, 'Tell worker to do two', receipt]);
+});
+
+test('an owner request that expires at the coordinator is shown as refused', async () => {
+  const f = sender(async () => instructed({ outcome: { status: 'refused', reason: 'expired' } }));
+  f.source.receive({ inputId: crypto.randomUUID(), text: 'Tell worker to run', expiresAt: Date.now() + 1000 });
+  await f.flush();
   expect(f.rows.map(row => row.content)).toEqual(['Tell worker to run', 'Refused. The owner request expired before delivery.']);
+});
+
+test('the whole window stays within its size, and what is left out is marked', () => {
+  const entries = (count: number, text: string) => Array.from({ length: count }, (_, at) => ({ at, text: `${at} ${text}` }));
+  const size = (window: unknown) => Buffer.byteLength(JSON.stringify(window));
+  const notifications = Array.from({ length: 100 }, (_, index) => ({ notificationId: String(index), body: '\u20ac'.repeat(900) })) as never[];
+  const base = { from: 0, to: 1, closed: Array.from({ length: 300 }, (_, index) => `closed-${index}`), notifications, unchecked: [] };
+  for (const text of ['x'.repeat(7000), '\u20ac'.repeat(7000), '\u0001'.repeat(7000)]) {
+    const window = fitWindow({ ...base, changes: Array.from({ length: 32 }, (_, index) => ({ name: `busy-${index}`, entries: entries(20, text) })) });
+    expect(size(window)).toBeLessThanOrEqual(64000);
+    expect(window.changes).toHaveLength(32);
+    expect(window.changes.every(session => session.partial && session.entries.at(-1)!.text.startsWith('19 '))).toBe(true);
+    expect(window.unchecked).toEqual(['older notifications']);
+    expect(window.closed.at(-1)).toBe('280 more');
+  }
+  const quiet = { ...base, notifications: [], closed: [], changes: [{ name: 'quiet', entries: entries(3, 'done') }] };
+  expect(fitWindow(quiet)).toEqual(quiet);
+});
+
+test('a session that resumes while the list is read is still found', async () => {
+  const session = (sessionId: string, online: boolean): ListedSession => ({ target: { pcId: 'owned', sessionId, instanceId: crypto.randomUUID() }, name: sessionId, online, observedAt: 0 });
+  const sessions = Array.from({ length: 120 }, (_, index) => session(`old-${index}`, false));
+  const f = fixture({ sessions, onList: calls => { if (calls === 1) sessions.unshift(session('resumed', true)); } });
+  try {
+    await f.wake.reconcile(); await f.tick();
+    expect(f.operations.flatMap(o => o.kind === 'changes' ? [o.target.sessionId] : [])).toEqual(['resumed']);
+  } finally { f.wake.close(); }
 });
 
 test('a second owner message ends an undelivered first one, and each receipt follows its message', async () => {
@@ -348,9 +393,9 @@ test('a second owner message ends an undelivered first one, and each receipt fol
     signal!.addEventListener('abort', () => resolve({ ok: false, code: 'outcome_unknown' }));
     return promise;
   });
-  f.source.send({ inputId: first, text: 'Tell worker to do one', expiresAt: Date.now() + 1000 });
+  f.source.receive({ inputId: first, text: 'Tell worker to do one', expiresAt: Date.now() + 1000 });
   await f.flush();
-  f.source.send({ inputId: second, text: 'Tell worker to do two', expiresAt: Date.now() + 1000 });
+  f.source.receive({ inputId: second, text: 'Tell worker to do two', expiresAt: Date.now() + 1000 });
   await f.flush();
   expect(f.operations).toEqual([{ kind: 'instruct', inputId: first }, { kind: 'instruct', inputId: second }]);
   expect(f.rows.map(row => row.content)).toEqual([
@@ -373,7 +418,7 @@ test('terminal input is authorized first, and other input cancels it before deli
 test('delivery does not wait for a busy chat, but its rows do', async () => {
   const f = sender(async () => instructed({ outcome: { status: 'waiting' } }));
   f.busy = true;
-  f.source.send({ inputId: crypto.randomUUID(), text: 'Tell worker to run', expiresAt: Date.now() + 1000 });
+  f.source.receive({ inputId: crypto.randomUUID(), text: 'Tell worker to run', expiresAt: Date.now() + 1000 });
   await f.flush();
   expect(f.operations).toHaveLength(1);
   expect(f.rows).toEqual([]);

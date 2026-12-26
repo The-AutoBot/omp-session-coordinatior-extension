@@ -4,7 +4,7 @@ import type { ExtensionAPI, ExtensionContext, ToolResultEvent } from "@oh-my-pi/
 import { SessionConsult } from "./session-consult";
 import { SentinelCorrection } from "./sentinel-correction";
 import type { SentinelCorrectionRequest } from "../shared/sentinel-correction";
-import type { InspectOperation, InspectResult } from "../shared/session-consult";
+import type { HostInspectResult, InspectOperation, InspectResult } from "../shared/session-consult";
 import { deriveEnrolledRoomWebLink, discoverLocalCollabRoom, RegistryCommandError, type RegistryOutcome } from "./collab-registry";
 
 import {
@@ -394,9 +394,9 @@ class SessionBusRuntime {
       onVoiceCommand: command => this.nativeVoice.handle(command),
       onVoiceDisconnect: () => this.nativeVoice.close("closed"),
       onInputReceipt: request => this.nativeInputReceipt.handle(request),
-      onInspect: (operation, signal): Promise<InspectResult> => operation.kind === "prepare_automatic_answer" ? Promise.resolve(correction.prepareAnswer(operation, signal)) : consult.handle(operation, signal),
+      onInspect: (operation, signal): Promise<HostInspectResult> => operation.kind === "prepare_automatic_answer" ? Promise.resolve(correction.prepareAnswer(operation, signal)) : consult.handle(operation, signal),
       ...(isRootInteractive(ctx) ? {
-        onManagerPrompt: prompt => this.instructionSender(ctx)?.send(prompt),
+        onManagerPrompt: prompt => this.instructionSender(ctx)?.receive(prompt),
         onManagerInstruction: request => {
           if (this.managerInstructionTarget) this.managerInstructionTarget.receive(request);
           else client.managerInstructionReceipt({ type: "manager_instruction_receipt", actionId: request.actionId, outcome: { status: "refused", reason: "replaced" } });

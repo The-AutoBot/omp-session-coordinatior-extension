@@ -21,7 +21,7 @@ import {
   type VoiceHostEvent,
 } from "../shared/protocol";
 import { type InputReceiptRequest, type InputReceiptResult, inputReceiptResultSchema } from "../shared/collab-input-receipts";
-import { inspectResultSchema, type InspectOperation, type InspectResult } from "../shared/session-consult";
+import { hostInspectResultSchema, type HostInspectOperation, type HostInspectResult, type InspectOperation, type InspectResult } from "../shared/session-consult";
 import type { SentinelCorrectionRequest, SentinelCorrectionStatus } from "../shared/sentinel-correction";
 import { managerOperationSchema, managerResultFrameSchema, managerBindProofSchema, type ManagerOperation, type ManagerResult } from "../shared/manager";
 import type { z } from "zod";
@@ -83,7 +83,7 @@ export interface SessionBusClientOptions<TTimer> {
   onVoiceDisconnect?(): void;
   onInputReceipt?(request: InputReceiptRequest): Promise<InputReceiptResult>;
   inputReceiptAvailable?(): boolean;
-  onInspect?(operation: InspectOperation, signal: AbortSignal): Promise<InspectResult>;
+  onInspect?(operation: HostInspectOperation, signal: AbortSignal): Promise<HostInspectResult>;
   onCorrection?(request: SentinelCorrectionRequest): void;
   onCorrectionCancel?(requestId: string): void;
   onManagerPrompt?(frame: Extract<ServerFrame,{type:"manager_owner_prompt"}>): void;
@@ -300,6 +300,7 @@ export class SessionBusClient<TTimer> {
     const url = new URL(options.url);
     if (this.interactiveRoot && options.onManagerInstruction) url.searchParams.set("managerInstructions", "1");
     if (this.interactiveRoot && this.onCorrection && this.onInspect) url.searchParams.set("sentinelAutomaticAnswer", "1");
+    if (this.onInspect) url.searchParams.set("sessionWindow", "1");
     url.searchParams.set("optionalQuestions", "1");
     url.searchParams.set("reportPublish", "1");
     this.url = url.href;
@@ -809,7 +810,7 @@ export class SessionBusClient<TTimer> {
           .catch(() => ({ kind: "error" as const, code: "unavailable" as const }))
           .then(result => {
             if (controller.signal.aborted || socket !== this.socket || !this.registered) return;
-            const checked = inspectResultSchema.safeParse(result);
+            const checked = hostInspectResultSchema.safeParse(result);
             this.sendFrame({ type: "session_inspect_result", requestId: frame.requestId,
               result: checked.success ? checked.data : { kind: "error", code: "unavailable" } });
           }).catch(() => undefined).finally(() => this.inspections.delete(frame.requestId));

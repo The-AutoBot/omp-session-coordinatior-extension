@@ -63,7 +63,7 @@ test.skipIf(!fixture)('native owner instruction and open question over a real tw
   const sourceClient = new SessionBusClient({ url: ws.href, machineKey: config.host.machineKey, session: manager,
     allowSteer: false, interactiveRoot: true, timers, managementIdentity: { managerId: config.managerId, launchId: config.launchId },
     onInboundMessage: () => {}, onManagerInstruction: () => { throw Error('Manager is not an instruction target'); },
-    onManagerPrompt: frame => source.send(frame),
+    onManagerPrompt: frame => source.receive(frame),
   });
   const workerClient = new SessionBusClient({ url: ws.href, machineKey: config.workerPc.machineKey, session: worker,
     allowSteer: false, interactiveRoot: true, timers, onInboundMessage: () => {}, onManagerInstruction: frame => target.receive(frame),
