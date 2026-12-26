@@ -58,7 +58,7 @@ test.each(['session-and-notification', 'notification-only', 'codex-recovery'])('
     operations.push(operation);
     if (operation.kind === 'notifications') return { ok: true, value: { kind: 'notifications', page: { items: [{ notificationId: crypto.randomUUID(), pcId: 'owned', sessionId: 'offline', sessionLabel: 'Offline Worker', sessionName: 'Offline Worker', sessionRole: 'participant', kind: 'blocked', turnNumber: null, durationMs: null, outcome: null, inputType: null, createdAt: new Date(operation.from).toISOString(), readAt: null, title: 'IN_WINDOW_NOTIFICATION_MARKER', body: 'An alert, not completion proof' }], nextCursor: null }, coverage: { from: operation.from, to: operation.to, complete: false, gaps: ['Retention coverage limited'] } } };
     if (operation.kind === 'status') return { ok: true, value: { kind: 'status', snapshot: { manager: { id: managerId, hostPcId: 'owned', lifecycle: 'online', binding: { managerId, hostPcId: 'owned', launchId: crypto.randomUUID(), sessionId: manager.getSessionId(), instanceId, generation: 1 } }, observedAt: now } } };
-    if (operation.kind === 'list') return mode === 'notification-only' ? { ok: false, code: 'runtime_unavailable' } : { ok: true, value: { kind: 'list', page: { items: [{ target, name: 'Worker' }], total: 1, nextCursor: null } } } as ManagerResult;
+    if (operation.kind === 'list') return mode === 'notification-only' ? { ok: false, code: 'runtime_unavailable' } : { ok: true, value: { kind: 'list', page: { items: [{ target, name: 'Worker', online: true }], total: 1, nextCursor: null } } } as ManagerResult;
     if (operation.kind === 'changes') return { ok: true, value: { kind: 'changes', target, result: { kind: 'changes', sessionId: target.sessionId, from: operation.from, to: operation.to, entries: [{ at: now - 1, text: 'IN_WINDOW_WORKER_MARKER' }], nextCursor: null, truncated: false, coverage: { from: operation.from, to: operation.to, complete: true, gaps: [] } } } };
     throw Error('side_question_forbidden');
   };
@@ -105,8 +105,8 @@ test.each(['session-and-notification', 'notification-only', 'codex-recovery'])('
     const serialized = JSON.stringify(payloads[0]);
     expect(serialized).toContain('IN_WINDOW_NOTIFICATION_MARKER');
     expect(serialized).toContain('Offline Worker');
-    expect(serialized).toContain('Retention coverage limited');
-    if (mode === 'notification-only') { expect(serialized).toContain('Session list unavailable'); expect(serialized).not.toContain('IN_WINDOW_WORKER_MARKER'); }
+    expect(serialized).not.toContain('Retention coverage limited');
+    if (mode === 'notification-only') { expect(serialized).toContain('the session list'); expect(serialized).not.toContain('IN_WINDOW_WORKER_MARKER'); }
     else expect(serialized).toContain('IN_WINDOW_WORKER_MARKER');
     expect(serialized).toContain('not proof of task completion');
     expect(operations.filter(operation => operation.kind === 'notifications')).toEqual([{ kind: 'notifications', from: now - MANAGER_REVIEW_MS, to: now, limit: 100 }]);

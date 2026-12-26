@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test';
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { ExtensionAPI } from '@oh-my-pi/pi-coding-agent';
-import { ManagerInstructionTarget, ManagerOwnerTurn, installSessionManager } from '../src/extension/session-manager';
+import { ManagerInstructionSender, ManagerInstructionTarget, installSessionManager } from '../src/extension/session-manager';
 import { SessionBusClient } from '../src/extension/session-bus-client';
 import type { SessionDescriptor } from '../src/shared/protocol';
 
@@ -54,25 +54,29 @@ test.skipIf(!fixture)('native owner instruction and open question over a real tw
   let dismissed = false, shouldAsk = false, askAnswered = false;
   const uiContext = { formDialog, setWidget() {} } as unknown as ToolUIContext;
   const errors: string[] = [];
-  const results: string[] = [];
+  const managerContexts: string[] = [];
+  let managerGate: Promise<void> | undefined;
   const manager = config.managerSession, worker = config.workerTarget;
   const command = 'Tell native worker to run my focused checks.';
   const expected = 'From Manager, on your request\n\nrun my focused checks.';
-  let source!: ManagerOwnerTurn, target!: ManagerInstructionTarget;
+  let source!: ManagerInstructionSender, target!: ManagerInstructionTarget;
   const sourceClient = new SessionBusClient({ url: ws.href, machineKey: config.host.machineKey, session: manager,
     allowSteer: false, interactiveRoot: true, timers, managementIdentity: { managerId: config.managerId, launchId: config.launchId },
     onInboundMessage: () => {}, onManagerInstruction: () => { throw Error('Manager is not an instruction target'); },
-    onManagerPrompt: frame => source.prompt(frame),
+    onManagerPrompt: frame => source.send(frame),
   });
   const workerClient = new SessionBusClient({ url: ws.href, machineKey: config.workerPc.machineKey, session: worker,
     allowSteer: false, interactiveRoot: true, timers, onInboundMessage: () => {}, onManagerInstruction: frame => target.receive(frame),
   });
   const workerContexts: string[] = [];
   const modelSession = async (descriptor: SessionDescriptor, isManager: boolean) => {
-    const mock = createMockModel({ handler: context => {
+    const mock = createMockModel({ handler: async context => {
       if (isManager) {
-        if (context.messages.at(-1)?.role === 'toolResult') return { content: ['Receipt read.'] };
-        return { content: [{ type: 'toolCall', name: 'manager_instruction', arguments: {} }] };
+        // The seen failure: the Manager model answers and never calls a tool.
+        managerContexts.push(JSON.stringify(context.messages));
+        expect((context.tools ?? []).map(tool => tool.name)).not.toContain('manager_instruction');
+        await managerGate;
+        return { content: ['No instruction sent.'] };
       }
       workerContexts.push(JSON.stringify(context.messages));
       if (shouldAsk) {
@@ -90,10 +94,8 @@ test.skipIf(!fixture)('native owner instruction and open question over a real tw
       hasUI: true, toolNames: isManager ? [] : ['ask'], extensions: [(pi: ExtensionAPI) => {
         pi.registerProvider(model.provider, { api: model.api, baseUrl: model.baseUrl, apiKey: 'owned-no-secret', models: [model], streamSimple: mock.stream });
         if (isManager) {
-          source = new ManagerOwnerTurn(pi, (op, signal) => sourceClient.managerRequest(op, signal));
-          installSessionManager(pi, () => true, (op, signal) => sourceClient.managerRequest(op, signal), () => source);
-          pi.on('message_start', event => source.message(event.message));
-          pi.on('agent_end', () => source.end());
+          pi.on('session_start', (_event, ctx) => { source = new ManagerInstructionSender(pi, ctx, (op, signal) => sourceClient.managerRequest(op, signal)); });
+          installSessionManager(pi, () => true, (op, signal) => sourceClient.managerRequest(op, signal));
           pi.on('input', event => event.source === 'interactive' && source.terminal(event.text, !!event.images?.length) ? { handled: true } : undefined);
         } else {
           target = new ManagerInstructionTarget(pi, descriptor, () => workerClient.getStatus().state === 'registered',
@@ -109,18 +111,13 @@ test.skipIf(!fixture)('native owner instruction and open question over a real tw
     if (!isManager) created.setToolUIContext(uiContext, true);
     await initializeExtensions(created.session, { mode: 'tui', ...(!isManager ? { uiContext } : {}),
       reportSendError: () => { errors.push('native send error'); }, reportRuntimeError: error => { errors.push(`${error.event}: ${error.error}`); } });
-    if (isManager) created.session.subscribe(event => {
-      if (event.type === 'tool_execution_end' && event.toolName === 'manager_instruction') {
-        const first = event.result?.content?.[0];
-        results.push(first?.type === 'text' ? first.text : 'Missing tool result');
-      }
-    });
     return created.session;
   };
   const receiver = await modelSession(worker, false);
   const sender = await modelSession(manager, true);
   const delivered = () => receiver.sessionManager.getEntries().filter(entry => entry.type === 'custom_message' && entry.customType === 'manager:requested-instruction');
   const receipts = () => sender.sessionManager.getEntries().filter(entry => entry.type === 'custom_message' && entry.customType === 'manager:receipt');
+  const managerRows = () => sender.sessionManager.getEntries().flatMap(entry => entry.type === 'custom_message' && ['manager:owner-prompt', 'manager:receipt'].includes(entry.customType) ? [entry.customType] : []);
   const submit = async (text: string) => {
     const response = await fetch(`${config.base}/internal/manager`, {
       method: 'POST', headers: { Authorization: `Bearer ${config.dashboardToken}`, 'Content-Type': 'application/json' },
@@ -142,18 +139,21 @@ test.skipIf(!fixture)('native owner instruction and open question over a real tw
       await sender.promptCustomMessage({ customType, content: command, display: true, attribution: customType === 'collab-prompt' ? 'user' : 'agent' });
     }
     await sender.sendUserMessage(command);
-    expect(results).toHaveLength(6);
-    expect(results.every(text => text.includes('Only a new, authenticated owner message'))).toBe(true);
+    expect(managerContexts).toHaveLength(6);
     expect(delivered()).toHaveLength(0);
 
     await submit(command);
-    await observed(() => results.length === 7, 'Manager called the instruction tool');
-    expect(results[6]).toContain('Delivered');
     await observed(() => delivered().length === 1, 'native worker journal row');
     expect(delivered()).toEqual([expect.objectContaining({ content: expected, attribution: 'agent', display: true })]);
     await observed(() => workerContexts.some(context => context.includes('run my focused checks.')), 'instruction in worker model context');
     await observed(() => receipts().length === 1, 'Manager journal receipt');
     expect(receipts()[0]).toMatchObject({ content: expect.stringContaining('Delivered') });
+    expect(managerRows()).toEqual(['manager:owner-prompt', 'manager:owner-prompt', 'manager:receipt']);
+    expect(managerContexts).toHaveLength(6);
+    await sender.prompt('Did it arrive?');
+    expect(managerContexts).toHaveLength(7);
+    expect(managerContexts[6]).toContain(command);
+    expect(managerContexts[6]).toContain('Delivered to the session.');
 
     shouldAsk = true;
     const running = receiver.prompt('Open a real blocking ask');
@@ -171,8 +171,21 @@ test.skipIf(!fixture)('native owner instruction and open question over a real tw
 
     const result = await sender.extensionRunner!.emitInput('Tell native worker to handle the terminal request.', undefined, 'interactive');
     expect(result?.handled).toBe(true);
-    await observed(() => delivered().length === 3 && receipts().length === 3, 'native terminal owner input');
-    expect(delivered()[2]).toMatchObject({ attribution: 'agent', content: expect.stringContaining('handle the terminal request.') });
+    await observed(() => receipts().length === 3, 'native terminal owner input');
+    expect(receipts()[2]).toMatchObject({ content: 'Refused. Send this instruction from the app.' });
+    expect(delivered()).toHaveLength(2);
+
+    const gate = Promise.withResolvers<void>();
+    managerGate = gate.promise;
+    const answering = sender.prompt('Answer slowly');
+    await observed(() => managerContexts.length === 8, 'Manager is answering');
+    await submit('Tell native worker to start while Manager is answering.');
+    await observed(() => delivered().length === 3, 'delivery during a Manager turn');
+    expect(receipts()).toHaveLength(3);
+    gate.resolve();
+    await answering;
+    await observed(() => receipts().length === 4, 'receipt after the Manager turn');
+    expect(managerContexts).toHaveLength(8);
     expect(errors).toEqual([]);
     console.log('Native owner instruction and wait observed');
   } finally {

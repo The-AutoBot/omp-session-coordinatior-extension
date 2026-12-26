@@ -1,9 +1,10 @@
 import { test, expect } from 'bun:test';
 import type { ExtensionAPI, ExtensionContext } from '@oh-my-pi/pi-coding-agent';
-import { installSessionManager, ManagerSummaryTimer, MANAGER_REVIEW_MS } from '../src/extension/session-manager';
+import { installSessionManager, ManagerInstructionSender, ManagerSummaryTimer, MANAGER_REVIEW_MS } from '../src/extension/session-manager';
 import { managerOperationSchema, type ManagerOperation, type ManagerResult } from '../src/shared/manager';
 
-function fixture(options: { entries?: unknown[]; changes?: boolean; changesOnlyThrough?: number; partial?: boolean; unknown?: boolean; notifications?: boolean; listUnavailable?: boolean; inboxUnavailable?: boolean; notificationAt?: number; replies?: (string | Error)[] } = {}) {
+type ListedSession = { target: { pcId: string; sessionId: string; instanceId: string }; name: string; online: boolean; observedAt: number };
+function fixture(options: { entries?: unknown[]; changes?: boolean; changesOnlyThrough?: number; partial?: boolean; unknown?: boolean; notifications?: boolean; listUnavailable?: boolean; inboxUnavailable?: boolean; notificationAt?: number; replies?: (string | Error)[]; sessions?: ListedSession[]; entryChars?: (sessionId: string) => number } = {}) {
   const managerId = crypto.randomUUID(), instanceId = crypto.randomUUID();
   const target = { pcId: 'owned', sessionId: 'worker', instanceId: crypto.randomUUID() };
   let now = MANAGER_REVIEW_MS * 2, busy = false, pending = false, current = true;
@@ -33,7 +34,17 @@ function fixture(options: { entries?: unknown[]; changes?: boolean; changesOnlyT
       const item = { notificationId: crypto.randomUUID(), pcId: 'owned', sessionId: 'offline-worker', sessionLabel: 'Offline Worker', sessionName: 'Offline Worker', sessionRole: 'participant', createdAt: new Date(options.notificationAt ?? operation.from).toISOString(), kind: 'blocked', title: 'ALERT_MARKER', body: 'Needs review', readAt: new Date(operation.from).toISOString(), turnNumber: null, durationMs: null, outcome: null, inputType: null };
       return { ok: true, value: { kind: 'notifications', page: { items: options.notifications ? [item, item] : [], nextCursor: options.partial ? 'opaque-more' : null }, coverage: { from: operation.from, to: operation.to, complete: !options.partial, gaps: options.partial ? ['Retention may omit older receipts'] : [] } } } as ManagerResult;
     }
-    if (operation.kind === 'list') return options.listUnavailable ? { ok: false, code: 'runtime_unavailable' } : { ok: true, value: { kind: 'list', page: { items: [{ target, name: 'Worker', managedAgent: undefined }], total: 1, nextCursor: null } } } as ManagerResult;
+    if (operation.kind === 'list') {
+      if (options.listUnavailable) return { ok: false, code: 'runtime_unavailable' };
+      const items = options.sessions ?? [{ target, name: 'Worker', online: true, observedAt: now }], start = Number(operation.cursor ?? 0);
+      return { ok: true, value: { kind: 'list', page: { items: items.slice(start, start + 100), total: items.length, nextCursor: start + 100 < items.length ? String(start + 100) : null } } } as ManagerResult;
+    }
+    if (operation.kind === 'changes' && options.sessions) {
+      const session = options.sessions.find(item => item.target.instanceId === operation.target.instanceId)!;
+      if (!session.online) return { ok: false, code: 'stale_target' };
+      const entries = Array.from({ length: 10 }, (_, index) => ({ at: operation.from + index, text: `CHANGED_${session.target.sessionId}_${index} ` + 'x'.repeat(options.entryChars?.(session.target.sessionId) ?? 0) }));
+      return { ok: true, value: { kind: 'changes', target: operation.target, result: { kind: 'changes', sessionId: session.target.sessionId, from: operation.from, to: operation.to, entries, nextCursor: null, truncated: false, coverage: { from: operation.from, to: operation.to, complete: true, gaps: [] } } } };
+    }
     if (operation.kind === 'changes') {
       const changed = options.changes && operation.to <= (options.changesOnlyThrough ?? Infinity);
       return { ok: true, value: { kind: 'changes', target, result: { kind: 'changes', sessionId: target.sessionId, from: operation.from, to: operation.to, entries: options.entries ?? (changed ? [{ at: operation.from, text: `IN_WINDOW_${operation.to}` }] : []), nextCursor: null, truncated: !!options.partial, coverage: { from: operation.from, to: operation.to, complete: !options.partial, gaps: options.partial ? ['Some entries omitted'] : [] } } } } as ManagerResult;
@@ -43,10 +54,15 @@ function fixture(options: { entries?: unknown[]; changes?: boolean; changesOnlyT
   wake = new ManagerSummaryTimer(pi, ctx, managerId, instanceId, () => current, request, () => now);
   return { wake, sent, records, operations, contexts, get calls() { return calls; }, get now() { return now; }, set busy(value: boolean) { busy = value; }, set pending(value: boolean) { pending = value; }, set current(value: boolean) { current = value; },
     hold() { release = () => {}; }, release() { release?.(); release = undefined; },
-    async flush() { for (let i = 0; i < 16; i++) await Promise.resolve(); },
-    async tick() { now += MANAGER_REVIEW_MS; const [id, callback] = timers.entries().next().value!; timers.delete(id); callback(); for (let i = 0; i < 16; i++) await Promise.resolve(); },
+    async flush() { for (let i = 0; i < 64; i++) await Promise.resolve(); },
+    async tick() { now += MANAGER_REVIEW_MS; const [id, callback] = timers.entries().next().value!; timers.delete(id); callback(); for (let i = 0; i < 64; i++) await Promise.resolve(); },
     advance(ms: number) { now += ms; },
   };
+}
+
+function summaryData(context: unknown[]) {
+  const [prompt] = context as [{ content: [{ text: string }] }];
+  return JSON.parse(prompt.content[0].text.split('\n').at(-1)!) as { changes: Array<{ name: string; entries: unknown[] }>; closed: string[]; unchecked: string[] };
 }
 
 test('normal workers cannot register Manager tools; removed coordination operations reject', () => {
@@ -63,17 +79,17 @@ test('first tick only after full interval; no changes posts visible notice witho
 
 test('summary sees only frozen in-window delta; historical root/wake excluded and partial coverage explicit', async () => {
   const f = fixture({ changes: true, partial: true });
-  try { await f.wake.reconcile(); await f.tick(); expect(f.calls).toBe(1); expect(f.contexts[0]).toHaveLength(1); const text = JSON.stringify(f.contexts[0]); expect(text).toContain('IN_WINDOW'); expect(text).toContain('Some entries omitted'); expect(text).not.toContain('OLD_ROOT_MARKER'); expect(text).not.toContain('OLD_WAKE'); expect(f.sent).toHaveLength(1); expect(f.sent[0]!.options.triggerTurn).toBe(false); } finally { f.wake.close(); }
+  try { await f.wake.reconcile(); await f.tick(); expect(f.calls).toBe(1); expect(f.contexts[0]).toHaveLength(1); const text = JSON.stringify(f.contexts[0]); expect(text).toContain('IN_WINDOW'); expect(text).toContain('partial'); expect(text).not.toContain('OLD_ROOT_MARKER'); expect(text).not.toContain('OLD_WAKE'); expect(f.sent).toHaveLength(1); expect(f.sent[0]!.options.triggerTurn).toBe(false); } finally { f.wake.close(); }
 });
 
 test('busy defers latest frozen tick only, never slides window to idle or queues backlog', async () => {
   const f = fixture({ changes: true });
-  try { await f.wake.reconcile(); f.busy = true; await f.tick(); await f.tick(); const end = f.now; f.advance(5 * 60000); f.busy = false; f.wake.idle(); await f.flush(); const queries = f.operations.filter(o => o.kind === 'changes'); expect(queries).toHaveLength(1); expect(queries[0]).toMatchObject({ from: end - MANAGER_REVIEW_MS, to: end }); expect(JSON.stringify(f.contexts)).toContain('Older busy windows'); expect(f.calls).toBe(1); } finally { f.wake.close(); }
+  try { await f.wake.reconcile(); f.busy = true; await f.tick(); await f.tick(); const end = f.now; f.advance(5 * 60000); f.busy = false; f.wake.idle(); await f.flush(); const queries = f.operations.filter(o => o.kind === 'changes'); expect(queries).toHaveLength(1); expect(queries[0]).toMatchObject({ from: end - MANAGER_REVIEW_MS, to: end }); expect(JSON.stringify(f.contexts)).toContain('an earlier window, because this chat was busy'); expect(f.calls).toBe(1); } finally { f.wake.close(); }
 });
 
 test('exclusive end boundary rejected and incomplete no-change coverage does not call provider', async () => {
   const f = fixture({ entries: [{ at: MANAGER_REVIEW_MS * 3, text: 'AFTER_TICK' }] });
-  try { await f.wake.reconcile(); await f.tick(); expect(f.calls).toBe(0); expect(f.sent[0]!.message.content).toContain('invalid window'); } finally { f.wake.close(); }
+  try { await f.wake.reconcile(); await f.tick(); expect(f.calls).toBe(0); expect(f.sent[0]!.message.content).toBe('Last 30 minutes: no changes seen. Could not check Worker.'); } finally { f.wake.close(); }
 });
 
 test('unknown prior window is never replayed but later half-hour windows continue', async () => {
@@ -192,10 +208,10 @@ test('disconnect discards pending tick and new binding waits full interval; stal
 
 test('empty partial window posts bounded unavailable notice without inference', async () => {
   const f = fixture({ partial: true });
-  try { await f.wake.reconcile(); await f.tick(); expect(f.calls).toBe(0); expect(f.sent[0]!.message.content).toContain('no changes confirmed; coverage limited'); expect(f.sent[0]!.message.content.length).toBeLessThan(600); } finally { f.wake.close(); }
+  try { await f.wake.reconcile(); await f.tick(); expect(f.calls).toBe(0); expect(f.sent[0]!.message.content).toBe('Last 30 minutes: no changes seen. Could not check older notifications, Worker.'); } finally { f.wake.close(); }
 });
 
-test('notification-only offline summary deduplicates alerts and discloses retention without acknowledgement', async () => {
+test('notification-only offline summary deduplicates alerts and names what was not checked, without acknowledgement', async () => {
   const f = fixture({ notifications: true, listUnavailable: true, partial: true });
   try {
     await f.wake.reconcile(); f.busy = true; await f.tick(); const end = f.now; f.advance(60000); f.busy = false; f.wake.idle(); await f.flush();
@@ -203,7 +219,7 @@ test('notification-only offline summary deduplicates alerts and discloses retent
     expect(f.operations.filter(o => o.kind === 'notifications')).toEqual([{ kind: 'notifications', from: end - MANAGER_REVIEW_MS, to: end, limit: 100 }]);
     const text = JSON.stringify(f.contexts);
     expect(text.match(/ALERT_MARKER/g)).toHaveLength(1);
-    for (const marker of ['Offline Worker', 'Retention may omit', 'Session list unavailable', 'more retained alerts', 'not proof of task completion', 'receipt time']) expect(text).toContain(marker);
+    for (const marker of ['Offline Worker', 'the session list', 'older notifications', 'not proof of task completion', 'receipt time']) expect(text).toContain(marker);
     expect(f.operations.every(o => ['status', 'notifications', 'list'].includes(o.kind))).toBe(true);
     expect(f.sent[0]!.options.triggerTurn).toBe(false);
   } finally { f.wake.close(); }
@@ -212,7 +228,7 @@ test('notification-only offline summary deduplicates alerts and discloses retent
 test('unavailable inbox and exclusive-end receipts disclose gaps without provider calls', async () => {
   for (const options of [{ inboxUnavailable: true }, { notifications: true, notificationAt: MANAGER_REVIEW_MS * 3 }]) {
     const f = fixture(options);
-    try { await f.wake.reconcile(); await f.tick(); expect(f.calls).toBe(0); expect(f.sent[0]!.message.content).toContain('coverage limited'); expect(f.sent[0]!.message.content).toContain('Notification inbox'); } finally { f.wake.close(); }
+    try { await f.wake.reconcile(); await f.tick(); expect(f.calls).toBe(0); expect(f.sent[0]!.message.content).toBe('Last 30 minutes: no changes seen. Could not check notifications.'); } finally { f.wake.close(); }
   }
 });
 
@@ -242,4 +258,126 @@ test('session changes and notification signals share one bounded scheduled model
     expect(text).toContain('5 short bullets'); expect(text).toContain('maximum 120 words');
     expect(f.contexts[0]).toHaveLength(1);
   } finally { f.wake.close(); }
+});
+
+test('a window reads the live sessions behind 120 closed ones and leaves the closed ones out', async () => {
+  const session = (sessionId: string, online: boolean, observedAt: number): ListedSession =>
+    ({ target: { pcId: 'owned', sessionId, instanceId: crypto.randomUUID() }, name: sessionId, online, observedAt });
+  const start = MANAGER_REVIEW_MS * 2;
+  const closed = Array.from({ length: 120 }, (_, index) => session(`old-${index}`, false, start - 1));
+  const f = fixture({ sessions: [...closed, session('live-a', false, start + 1), session('live-a', true, start), session('live-b', true, start), session('just-closed', false, start + 1)] });
+  try {
+    await f.wake.reconcile(); await f.tick();
+    expect(f.operations.flatMap(o => o.kind === 'changes' ? [o.target.sessionId] : [])).toEqual(['live-a', 'live-b']);
+    const data = summaryData(f.contexts[0]!);
+    expect(data.changes.map(change => [change.name, change.entries.length])).toEqual([['live-a', 10], ['live-b', 10]]);
+    expect(data.closed).toEqual(['just-closed']);
+    expect(data.unchecked).toEqual([]);
+  } finally { f.wake.close(); }
+});
+
+test('only old closed sessions give one short sentence', async () => {
+  const f = fixture({ sessions: Array.from({ length: 120 }, (_, index) => ({ target: { pcId: 'owned', sessionId: `old-${index}`, instanceId: crypto.randomUUID() }, name: `old-${index}`, online: false, observedAt: 1 })) });
+  try {
+    await f.wake.reconcile(); await f.tick();
+    expect(f.calls).toBe(0);
+    expect(f.sent.map(item => item.message.content)).toEqual(['Last 30 minutes: no session changes or notifications.']);
+  } finally { f.wake.close(); }
+});
+
+test('one busy session loses its oldest rows and does not crowd out the quiet ones', async () => {
+  const live = ['busy', 'quiet-a', 'quiet-b'].map(sessionId => ({ target: { pcId: 'owned', sessionId, instanceId: crypto.randomUUID() }, name: sessionId, online: true, observedAt: 0 }));
+  const f = fixture({ sessions: live, entryChars: sessionId => sessionId === 'busy' ? 7900 : 0 });
+  try {
+    await f.wake.reconcile(); await f.tick();
+    const text = JSON.stringify(f.contexts);
+    for (const marker of ['CHANGED_quiet-a_0', 'CHANGED_quiet-b_0', 'CHANGED_busy_9', 'partial']) expect(text).toContain(marker);
+    expect(text).not.toContain('CHANGED_busy_0');
+  } finally { f.wake.close(); }
+});
+
+function sender(answer: (operation: ManagerOperation, signal?: AbortSignal) => Promise<ManagerResult>) {
+  const rows: Array<{ type: string; content: string; inContext: boolean }> = [], operations: ManagerOperation[] = [], timers: Array<() => void> = [];
+  let busy = false;
+  const pi = { sendMessage(message: { customType: string; content: string; excludeFromContext?: boolean }, options: { triggerTurn?: boolean }) {
+    expect(options.triggerTurn).toBe(false);
+    rows.push({ type: message.customType, content: message.content, inContext: !message.excludeFromContext });
+  } } as unknown as ExtensionAPI;
+  const ctx = { isIdle: () => !busy, setTimeout(callback: () => void) { timers.push(callback); return timers.length; }, clearTimer() {} } as unknown as ExtensionContext;
+  const source = new ManagerInstructionSender(pi, ctx, (operation, signal) => { operations.push(operation); return answer(operation, signal); });
+  return { source, rows, operations, timers, set busy(value: boolean) { busy = value; }, async flush() { for (let i = 0; i < 32; i++) await Promise.resolve(); } };
+}
+const instructed = (value: Omit<Extract<Extract<ManagerResult, { ok: true }>['value'], { kind: 'instruct' }>, 'kind'>): ManagerResult => ({ ok: true, value: { kind: 'instruct', ...value } });
+
+test('an owner message is delivered once without a model turn and keeps its receipt in context', async () => {
+  const f = sender(async () => instructed({ outcome: { status: 'delivered' } }));
+  const inputId = crypto.randomUUID();
+  f.source.send({ inputId, text: 'Tell worker to run', expiresAt: Date.now() + 1000 });
+  await f.flush();
+  expect(f.operations).toEqual([{ kind: 'instruct', inputId }]);
+  expect(f.rows).toEqual([
+    { type: 'manager:owner-prompt', content: 'Tell worker to run', inContext: true },
+    { type: 'manager:receipt', content: 'Delivered to the session. This does not mean the work is complete.', inContext: true },
+  ]);
+});
+
+test('several matches show the candidates to choose from', async () => {
+  const f = sender(async () => instructed({ outcome: { status: 'refused', reason: 'ambiguous' }, candidates: [
+    { pc: 'GAK-Laptop', pcId: 'pc-1', name: 'First', sessionId: 'one', online: true }, { pc: 'GAK-Laptop', pcId: 'pc-1', name: 'Second', sessionId: 'two', online: true }] }));
+  f.source.send({ inputId: crypto.randomUUID(), text: 'Tell the session on GAK-Laptop to run', expiresAt: Date.now() + 1000 });
+  await f.flush();
+  expect(f.rows[1]!.content).toContain('Refused. More than one session matches.');
+  expect(f.rows[1]!.content).toContain('GAK-Laptop: First (online). Use “Tell one on pc-1 to …”');
+  expect(f.rows[1]!.content).toContain('GAK-Laptop: Second (online). Use “Tell two on pc-1 to …”');
+});
+
+test('an expired owner message is shown as refused and never requested', async () => {
+  const f = sender(async () => { throw Error('must not be requested'); });
+  f.source.send({ inputId: crypto.randomUUID(), text: 'Tell worker to run', expiresAt: Date.now() });
+  await f.flush();
+  expect(f.operations).toEqual([]);
+  expect(f.rows.map(row => row.content)).toEqual(['Tell worker to run', 'Refused. The owner request expired before delivery.']);
+});
+
+test('a second owner message ends an undelivered first one, and each receipt follows its message', async () => {
+  const first = crypto.randomUUID(), second = crypto.randomUUID();
+  const f = sender((operation, signal) => {
+    if (operation.kind !== 'instruct') throw Error('unexpected operation');
+    if (operation.inputId === second) return Promise.resolve(instructed({ outcome: { status: 'delivered' } }));
+    const { promise, resolve } = Promise.withResolvers<ManagerResult>();
+    signal!.addEventListener('abort', () => resolve({ ok: false, code: 'outcome_unknown' }));
+    return promise;
+  });
+  f.source.send({ inputId: first, text: 'Tell worker to do one', expiresAt: Date.now() + 1000 });
+  await f.flush();
+  f.source.send({ inputId: second, text: 'Tell worker to do two', expiresAt: Date.now() + 1000 });
+  await f.flush();
+  expect(f.operations).toEqual([{ kind: 'instruct', inputId: first }, { kind: 'instruct', inputId: second }]);
+  expect(f.rows.map(row => row.content)).toEqual([
+    'Tell worker to do one', 'Delivery unknown. Check the target chat before sending again.',
+    'Tell worker to do two', 'Delivered to the session. This does not mean the work is complete.',
+  ]);
+});
+
+test('terminal input is authorized first, and other input cancels it before delivery', async () => {
+  const authorization = Promise.withResolvers<ManagerResult>();
+  const f = sender(async operation => operation.kind === 'owner_input' && operation.text ? authorization.promise : { ok: true, value: { kind: 'owner_input' } });
+  expect(f.source.terminal('Tell worker to run', false)).toBe(true);
+  expect(f.source.terminal('What changed?', false)).toBe(false);
+  authorization.resolve({ ok: true, value: { kind: 'owner_input' } });
+  await f.flush();
+  expect(f.operations.map(operation => operation.kind)).toEqual(['owner_input', 'owner_input']);
+  expect(f.rows[1]!.content).toContain('A newer input or cancellation ended the owner request before delivery.');
+});
+
+test('delivery does not wait for a busy chat, but its rows do', async () => {
+  const f = sender(async () => instructed({ outcome: { status: 'waiting' } }));
+  f.busy = true;
+  f.source.send({ inputId: crypto.randomUUID(), text: 'Tell worker to run', expiresAt: Date.now() + 1000 });
+  await f.flush();
+  expect(f.operations).toHaveLength(1);
+  expect(f.rows).toEqual([]);
+  f.busy = false;
+  f.timers.at(-1)!();
+  expect(f.rows.map(row => row.type)).toEqual(['manager:owner-prompt', 'manager:receipt']);
 });

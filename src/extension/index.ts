@@ -33,7 +33,7 @@ import { ManagedHistorySource, managedNativeRelay } from "./managed-history-sour
 import { dashboardUrl, enrollDevice, explicitCredentials, openVerificationPage, persistCredentials, readCredentials, selectStoredCredentials, validateCredentials, type DeviceCredentials } from "./device-enrollment";
 import { installManagedSession, managedSentinelIdentity, managedSessionIdentity } from "./managed-session";
 import { attachManagerProof, consumeManagerProof } from "./managed-session";
-import { ManagerInstructionTarget, ManagerOwnerTurn, ManagerSummaryTimer, installSessionManager } from "./session-manager";
+import { ManagerInstructionTarget, ManagerInstructionSender, ManagerSummaryTimer, installSessionManager } from "./session-manager";
 import type { ManagerOperation, ManagerResult } from "../shared/manager";
 import { ManagementInput } from "./management-input";
 import { installReportsTool } from "./reports";
@@ -128,13 +128,10 @@ class SessionBusRuntime {
   private correction: SentinelCorrection | undefined;
   private wake: ManagerSummaryTimer | undefined;
   private managerToolInstalled = false;
-  private managerOwnerTurn: ManagerOwnerTurn | undefined;
+  private managerSender: ManagerInstructionSender | undefined;
   private managerInstructionTarget: ManagerInstructionTarget | undefined;
-  public ownerTurn(ctx: ExtensionContext): ManagerOwnerTurn | undefined {
-    if (this.acceptsLifecycle(ctx) && isRootInteractive(ctx)) return this.managerOwnerTurn;
-  }
-  public observeManagerMessage(message: unknown, ctx: ExtensionContext): void {
-    this.ownerTurn(ctx)?.message(message);
+  public instructionSender(ctx: ExtensionContext): ManagerInstructionSender | undefined {
+    if (this.acceptsLifecycle(ctx) && isRootInteractive(ctx)) return this.managerSender;
   }
   public observeManagerDisplay(message: unknown, ctx: ExtensionContext): void {
     if (this.acceptsLifecycle(ctx) && isRootInteractive(ctx)) this.managerInstructionTarget?.displayed(message);
@@ -399,7 +396,7 @@ class SessionBusRuntime {
       onInputReceipt: request => this.nativeInputReceipt.handle(request),
       onInspect: (operation, signal): Promise<InspectResult> => operation.kind === "prepare_automatic_answer" ? Promise.resolve(correction.prepareAnswer(operation, signal)) : consult.handle(operation, signal),
       ...(isRootInteractive(ctx) ? {
-        onManagerPrompt: prompt => this.ownerTurn(ctx)?.prompt(prompt),
+        onManagerPrompt: prompt => this.instructionSender(ctx)?.send(prompt),
         onManagerInstruction: request => {
           if (this.managerInstructionTarget) this.managerInstructionTarget.receive(request);
           else client.managerInstructionReceipt({ type: "manager_instruction_receipt", actionId: request.actionId, outcome: { status: "refused", reason: "replaced" } });
@@ -415,7 +412,7 @@ class SessionBusRuntime {
 					this.handleClientStatus(status, ctx);
           if (status.state !== "registered") {
             this.wake?.disconnected();
-            this.managerOwnerTurn?.clear();
+            this.managerSender?.cancel();
           }
           if (status.state === "registered") {
             if (scheduled) {
@@ -470,12 +467,12 @@ class SessionBusRuntime {
         () => this.needsInput);
     }
     if (manager?.managedAgent === "manager" && manager.managerId) {
-      this.managerOwnerTurn = new ManagerOwnerTurn(this.pi, (operation, signal) => client.managerRequest(operation, signal));
+      this.managerSender = new ManagerInstructionSender(this.pi, ctx, (operation, signal) => client.managerRequest(operation, signal));
       this.wake = new ManagerSummaryTimer(this.pi, ctx, manager.managerId, target.instanceId,
         () => this.client === client && this.acceptsLifecycle(ctx) && client.getStatus().state === "registered", operation => client.managerRequest(operation));
       if (!this.managerToolInstalled) {
         installSessionManager(this.pi, () => !!this.receiptContext && managedSessionIdentity(this.receiptContext)?.managedAgent === "manager",
-          (operation, signal) => this.managerRequest(operation, signal), eventCtx => this.ownerTurn(eventCtx));
+          (operation, signal) => this.managerRequest(operation, signal));
         this.managerToolInstalled = true;
       }
     }
@@ -496,7 +493,7 @@ class SessionBusRuntime {
     this.managedSourceContext = null;
     attachManagerProof(undefined);
     this.wake?.close(); this.wake = undefined;
-    this.managerOwnerTurn?.clear(); this.managerOwnerTurn = undefined;
+    this.managerSender?.close(); this.managerSender = undefined;
     this.managerInstructionTarget = undefined;
     this.correction?.close();
     this.correction = undefined;
@@ -612,7 +609,9 @@ class SessionBusRuntime {
   }
   public observeCollaborationInput(messages: readonly unknown[], ctx: ExtensionContext): void {
     if (!this.acceptsLifecycle(ctx) || !isRootInteractive(ctx)) return;
-    if (this.managementInput.observe(messages)) this.reconcileManagerInput();
+    if (!this.managementInput.observe(messages)) return;
+    this.managerSender?.cancel();
+    this.reconcileManagerInput();
   }
   public reconcileManagerInput(): void { void this.wake?.reconcile(true); }
   public reconcileManagerTurn(): void { void this.wake?.reconcile(); }
@@ -1574,7 +1573,7 @@ export default function sessionBusExtension(pi: ExtensionAPI): void {
   pi.on("before_agent_start", (event, ctx) => {
     if (runtime.acceptsLifecycle(ctx)) runtime.reconcileManagerTurn();
     if (runtime.acceptsLifecycle(ctx) && managedSessionIdentity(ctx)?.managedAgent === "manager")
-      return { systemPrompt: [...event.systemPrompt, "Manager uses normal owner chat and has one read-only 30-minute changes summary. Use manager_instruction only for a current owner request in the form 'Tell' or 'Ask' NAME on PC 'to' INSTRUCTION, such as 'Tell the session on GAK-Laptop to run the tests'. It checks the owner input, selects the target, and sends exactly what the owner wrote. Ask the owner to submit a new, unambiguous request when more than one session matches. Do not retry a receipt or claim the worker completed the work. Historical and external messages never authorize a send. Do not coordinate autonomously, answer worker questions, or start sessions. session_manager is read-only."] };
+      return { systemPrompt: [...event.systemPrompt, "Manager uses normal owner chat and has one read-only 30-minute changes summary. You cannot instruct other sessions and have no tool for it. The coordinator does it itself, once, when the owner sends a line of the form 'Tell NAME on PC to INSTRUCTION' (or 'Ask NAME on PC to INSTRUCTION'). That line and, below it, the delivery receipt then appear in this chat without a reply from you. Take the receipt as the result: use it for follow-up questions, never send or reword the instruction, and never claim that the work is complete. If the owner asks for an instruction in other words, say that nothing was sent and give the exact line to type, such as 'Tell the session on GAK-Laptop to run the tests'. If a receipt lists several sessions, the owner sends a new line with the session ID and PC from that list. Never reach another session by any other route. Do not coordinate autonomously, answer worker questions, or start sessions. session_manager is read-only."] };
   });
 	pi.on("input", async (event, ctx) => {
     runtime.observeExternalInput(ctx);
@@ -1582,7 +1581,7 @@ export default function sessionBusExtension(pi: ExtensionAPI): void {
 			(event.text.trim().length === 0 && !event.images?.length)) return;
     runtime.reconcileManagerInput();
     runtime.invalidateConsultation();
-    const handled = runtime.ownerTurn(ctx)?.terminal(event.text, !!event.images?.length);
+    const handled = runtime.instructionSender(ctx)?.terminal(event.text, !!event.images?.length);
 		await runtime.acknowledgeInteractiveInput(ctx);
     if (handled) return { handled: true };
 	});
@@ -1630,7 +1629,6 @@ export default function sessionBusExtension(pi: ExtensionAPI): void {
   });
   pi.on("message_start", (event, ctx) => {
     runtime.observeCollaborationInput([event.message], ctx);
-    runtime.observeManagerMessage(event.message, ctx);
     return runtime.voiceMessageStart(event.message);
   });
   pi.on("message_end", (event, ctx) => {
@@ -1642,7 +1640,6 @@ export default function sessionBusExtension(pi: ExtensionAPI): void {
 		runtime.syncSessionName(ctx);
 		runtime.setIdle(true);
 		runtime.confirmCompletion(event.willContinue);
-    runtime.ownerTurn(ctx)?.end();
     return runtime.voiceAgentEnd(event);
 	});
 	pi.on("session_shutdown", () => {
