@@ -318,14 +318,15 @@ export class ManagerSummaryTimer {
   /** Newest rows first, page by page; entries stay in time order. */
   private async changes(target: ManagerTarget, from: number, to: number): Promise<Omit<SessionChanges, 'name'> | null> {
     const entries: Change[] = [];
-    let cursor: string | undefined, characters = 0;
+    let cursor: string | undefined, characters = 0, partial = false;
     for (let page = 0; page < CHANGE_PAGES; page++) {
       const response = await this.request({ kind: 'changes', target, from, to, limit: 100, ...(cursor ? { cursor } : {}) }).catch(() => null);
       const result = response?.ok && response.value.kind === 'changes' ? response.value.result : null;
       if (!result || result.from !== from || result.to !== to || result.entries.some(entry => entry.at < from || entry.at >= to))
         return page ? { entries, partial: true } : null;
       entries.unshift(...result.entries);
-      if (!result.nextCursor) return { entries, ...(result.truncated ? { partial: true } : {}) };
+      partial ||= result.truncated;
+      if (!result.nextCursor) return { entries, ...(partial ? { partial } : {}) };
       cursor = result.nextCursor;
       for (const entry of result.entries) characters += entry.text.length;
       if (characters >= WINDOW_BYTES) break;
@@ -409,7 +410,10 @@ export class ManagerSummaryTimer {
           this.post(`Manager update failed: ${failure}.${retryWindow ? ' The previous window could not be recovered.' : ''}`);
           return;
         }
-        this.post(reply.length <= SUMMARY_MAX_CHARS ? reply : reply.slice(0, SUMMARY_MAX_CHARS - 1).replace(/[\uD800-\uDBFF]$/u, '').trimEnd() + '…');
+        // Said here and not left to the model: what this summary could not read.
+        const missing = [...new Set([...window.changes.filter(session => session.partial).map(session => session.name), ...window.unchecked])];
+        const note = missing.length ? `\n\nNot fully read: ${missing.slice(0, 5).join(', ')}${missing.length > 5 ? ` and ${missing.length - 5} more` : ''}.` : '';
+        this.post((reply.length <= SUMMARY_MAX_CHARS ? reply : reply.slice(0, SUMMARY_MAX_CHARS - 1).replace(/[\uD800-\uDBFF]$/u, '').trimEnd() + '…') + note);
       }
       this.pi.appendEntry('manager:summary-state', { ...state, phase: 'settled' });
     } catch { /* Journal or dispatch failures have unknown outcomes. Do not replay them. */ }

@@ -80,7 +80,7 @@ test('first tick only after full interval; no changes posts visible notice witho
 
 test('summary sees only frozen in-window delta; historical root/wake excluded and partial coverage explicit', async () => {
   const f = fixture({ changes: true, partial: true });
-  try { await f.wake.reconcile(); await f.tick(); expect(f.calls).toBe(1); expect(f.contexts[0]).toHaveLength(1); const text = JSON.stringify(f.contexts[0]); expect(text).toContain('IN_WINDOW'); expect(text).toContain('partial'); expect(text).not.toContain('OLD_ROOT_MARKER'); expect(text).not.toContain('OLD_WAKE'); expect(f.sent).toHaveLength(1); expect(f.sent[0]!.options.triggerTurn).toBe(false); } finally { f.wake.close(); }
+  try { await f.wake.reconcile(); await f.tick(); expect(f.calls).toBe(1); expect(f.contexts[0]).toHaveLength(1); const text = JSON.stringify(f.contexts[0]); expect(text).toContain('IN_WINDOW'); expect(text).toContain('partial'); expect(text).not.toContain('OLD_ROOT_MARKER'); expect(text).not.toContain('OLD_WAKE'); expect(f.sent).toHaveLength(1); expect(f.sent[0]!.options.triggerTurn).toBe(false); expect(JSON.stringify(f.sent[0])).toContain('Not fully read: '); } finally { f.wake.close(); }
 });
 
 test('busy defers latest frozen tick only, never slides window to idle or queues backlog', async () => {
