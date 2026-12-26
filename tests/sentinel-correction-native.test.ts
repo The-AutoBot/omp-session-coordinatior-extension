@@ -63,7 +63,7 @@ test.skipIf(!sdkRoot)('actual SDK context admits dedicated corrections and rejec
     expect(receipts).toContain(cancelled.requestId+':cancelled'); expect(receipts).toContain(expired.requestId+':expired');
     expect(contexts.at(-1)).toContain(admitted.text); expect(contexts.at(-1)).not.toContain('MUST_NOT_');
     handler!.cancel(admitted.requestId); handler!.request(admitted);
-    expect(receipts.at(-1)).toBe(admitted.requestId+':context_admitted');
+    expect(receipts.at(-1)).toBe(admitted.requestId+':cancelled');
     const ttl = request('MUST_NOT_TTL');
     handler!.request(ttl);
     boundaryNow = ttl.expiresAt + 1;

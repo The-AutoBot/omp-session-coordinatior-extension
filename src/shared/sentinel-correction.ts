@@ -1,9 +1,11 @@
 import { z } from 'zod';
 
+export const routineAnswerPolicy = 'routine-only-v1';
 export const automaticAnswerSchema = z.object({
- kind: z.literal('prepare_automatic_answer'), toolCallId: z.string().min(1).max(512),
- values: z.record(z.string().regex(/^[a-z][a-z0-9_]{0,63}$/), z.union([z.string().min(1).max(128), z.array(z.string().min(1).max(128)).min(1).max(4)])),
+ kind: z.literal('prepare_automatic_answer'), policy: z.literal(routineAnswerPolicy), toolCallId: z.string().min(1).max(512),
+ values: z.record(z.string().regex(/^[a-z][a-z0-9_]{0,63}$/), z.union([z.string().max(128), z.array(z.string().min(1).max(128)).length(1)])),
  expiresAt: z.number().int().positive(),
+ field: z.object({name: z.string().regex(/^[a-z][a-z0-9_]{0,63}$/), stage: z.enum(['armed', 'sent'])}).strict().optional(),
 }).strict();
 
 export const sentinelCorrectionStatusSchema = z.enum(['context_admitted', 'expired', 'cancelled', 'unavailable', 'unsupported_host']);
