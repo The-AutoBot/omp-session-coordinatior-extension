@@ -14,6 +14,8 @@ import { assertWindowsPrivatePath, establishWindowsPrivatePath, assertWindowsLis
 const digest = (text: string) => createHash("sha256").update(text).digest("hex");
 const MAX_REPLY = 192 * 1024;
 const MAX_REQUEST = 4096;
+/** A longer entry is only announced in its page. The reader fetches it in parts. */
+const DEFERRED_BYTES = 12 * 1024;
 interface RuntimePointer { version: 1; pcId: string; pid: number; instanceId: string; relayOrigin: string }
 interface SourceContext { pcId: string; sessionId: string; instanceId: string; generation: number; ctx: ExtensionContext }
 interface VoiceAuthorization {
@@ -92,7 +94,14 @@ export class ManagedHistorySource {
   private readonly sockets = new Set<Socket>();
   private readonly cursors = new Map<string, { generation: string; end: number }>();
   private readonly refs = new Map<string, { generation: string; id: string; digest: string }>();
+  /** The branch of the current generation. Its contents may be 100 MB, so nothing below reads them all. */
+  private branch: readonly SessionEntry[] = [];
+  private revision: number | undefined;
+  /** Only for an OMP without `bodyRevision`. */
   private hashes: string[] = [];
+  private measured = new WeakMap<SessionEntry, { size: number; digest: string }>();
+  /** A long entry is read in many parts. The memory is given back when it is needed. */
+  private lastBody: { digest: string; bytes: WeakRef<Buffer> } | undefined;
   private contentGeneration = randomUUID();
   private hostKey = "";
   private readonly voiceAuthorizations = new Map<string, VoiceAuthorization>();
@@ -269,14 +278,39 @@ export class ManagedHistorySource {
         managedNativeRelay(room.url) !== runtime.relayOrigin || !room.host.connected || room.host.access !== "control") return null;
     return { pcId: captured.pcId, sessionId: captured.sessionId, instanceId: captured.instanceId, generation: captured.generation, nativeLink: room.url, hostInstanceId: room.host.instanceId, hostGeneration: room.host.generation };
   }
-  private resetContent(): void { this.contentGeneration = randomUUID(); this.hashes = []; this.cursors.clear(); this.refs.clear(); this.hostKey = ""; }
+  private resetContent(): void {
+    this.contentGeneration = randomUUID(); this.branch = []; this.hashes = []; this.measured = new WeakMap(); this.lastBody = undefined;
+    this.cursors.clear(); this.refs.clear(); this.hostKey = "";
+  }
   private canonical(binding: ManagedSourceBinding): { entries: SessionEntry[]; generation: string } {
-    const entries = this.options.binding()!.ctx.sessionManager.getBranch();
-    const hashes = entries.map(entry => digest(JSON.stringify(entry)));
-    const hostKey = JSON.stringify(binding);
-    if (hostKey !== this.hostKey || hashes.length < this.hashes.length || this.hashes.some((hash, index) => hashes[index] !== hash)) this.resetContent();
-    this.hostKey = hostKey; this.hashes = hashes;
+    const manager: { getBranch(): SessionEntry[]; bodyRevision?: number } = this.options.binding()!.ctx.sessionManager;
+    const entries = manager.getBranch(), revision = manager.bodyRevision, hostKey = JSON.stringify(binding);
+    // OMP appends entries, replaces them, or edits them in place and then raises bodyRevision.
+    const hashes = revision === undefined ? entries.map(entry => digest(JSON.stringify(entry))) : [];
+    const kept = revision === undefined ? this.hashes.every((hash, index) => hashes[index] === hash)
+      : revision === this.revision && this.branch.every((entry, index) => entries[index] === entry);
+    if (hostKey !== this.hostKey || !kept) this.resetContent();
+    this.hostKey = hostKey; this.branch = entries; this.revision = revision; this.hashes = hashes;
     return { entries, generation: this.contentGeneration };
+  }
+  private measure(entry: SessionEntry): { size: number; digest: string } {
+    let result = this.measured.get(entry);
+    if (!result) {
+      const text = JSON.stringify(entry), size = Buffer.byteLength(text);
+      result = { size, digest: size > DEFERRED_BYTES ? digest(text) : "" };
+      this.measured.set(entry, result);
+    }
+    return result;
+  }
+  /** All parts of a body come from the text its page announced. Without this check a rare edit that OMP does not announce, after a failed write, could mix two. */
+  private bodyBytes(entry: SessionEntry, expected: string): Buffer | undefined {
+    const kept = this.lastBody?.digest === expected ? this.lastBody.bytes.deref() : undefined;
+    if (kept) return kept;
+    const text = JSON.stringify(entry);
+    if (digest(text) !== expected) return undefined;
+    const bytes = Buffer.from(text);
+    this.lastBody = { digest: expected, bytes: new WeakRef(bytes) };
+    return bytes;
   }
   isVoiceAuthorizationCurrent(claim: NativeVoiceBinding): boolean {
     const managed = claim.managed;
@@ -376,8 +410,9 @@ export class ManagedHistorySource {
         const ref = this.refs.get(operation.entryId);
         if (!ref || ref.generation !== canonical.generation) return { ok: false, code: "invalidated" };
         const entry = context.ctx.sessionManager.getEntry(ref.id);
-        if (!entry || digest(JSON.stringify(entry)) !== ref.digest || !canonical.entries.some(item => item.id === ref.id)) return { ok: false, code: "invalidated" };
-        const bytes = Buffer.from(JSON.stringify(entry));
+        if (!entry || !canonical.entries.some(item => item.id === ref.id)) return { ok: false, code: "invalidated" };
+        const bytes = this.bodyBytes(entry, ref.digest);
+        if (!bytes) { this.resetContent(); return { ok: false, code: "invalidated" }; }
         const offset = operation.offset;
         const limit = Math.min(32 * 1024, Math.max(4, operation.limit ?? 32 * 1024));
         if (!Number.isSafeInteger(limit) || offset > bytes.length || offset < bytes.length && (bytes[offset]! & 0xc0) === 0x80) return { ok: false, code: "invalid" };
@@ -397,19 +432,19 @@ export class ManagedHistorySource {
       const entries: unknown[] = []; const deferred: ManagedDeferredBody[] = []; let bytes = 0; let start = end;
       while (start > 0 && entries.length < count) {
         const entry = canonical.entries[start - 1]!;
-        const original = JSON.stringify(entry); const size = Buffer.byteLength(original);
+        const { size, digest: contentDigest } = this.measure(entry);
         let projected: unknown = entry;
         let body: ManagedDeferredBody | undefined;
-        if (size > 12 * 1024) {
-          const contentDigest = digest(original);
+        let cost = size + 4;
+        if (size > DEFERRED_BYTES) {
           const ref = digest(`${canonical.generation}:${entry.id}:${contentDigest}`);
           projected = { id: entry.id, type: entry.type, timestamp: entry.timestamp };
           body = { entryId: entry.id, ref, bytes: size, reason: "deferred" };
+          cost = Buffer.byteLength(JSON.stringify(projected)) + Buffer.byteLength(JSON.stringify(body)) + 4;
         }
-        const cost = Buffer.byteLength(JSON.stringify(projected)) + (body ? Buffer.byteLength(JSON.stringify(body)) : 0) + 4;
         if (bytes + cost > MAX_REPLY) break;
         if (body) {
-          this.refs.set(body.ref, { generation: canonical.generation, id: entry.id, digest: digest(original) });
+          this.refs.set(body.ref, { generation: canonical.generation, id: entry.id, digest: contentDigest });
           deferred.unshift(body);
         }
         bytes += cost; entries.unshift(projected); start--;

@@ -41,11 +41,12 @@ async function fixture() {
   const nativeLink = `https://collab.example.test/#${relayOrigin}/r/fixture-room.${Buffer.alloc(48, 1).toString("base64url")}`;
   let branch = Array.from({ length: 250 }, (_, i) => ({ id: `entry-${i}`, parentId: i ? `entry-${i - 1}` : null,
     timestamp: "2026-01-01T00:00:00.000Z", type: "custom_message", customType: "fixture", content: `body-${i}`, details: {} })) as SessionEntry[];
+  let bodyRevision: number | undefined = 0;
   let room: RegistryRoom | null = { host: { instanceId: "host-one", generation: 1, sessionId: "session-one", connected: true, access: "control", inputRequired: false }, url: nativeLink };
   const ctx = { mode: "tui", hasUI: true, ui: {
     confirm: () => { throw Error("Managed history source must not request device approval"); },
     select: () => { throw Error("Managed history source must not request device approval"); } },
-    sessionManager: { getSessionId: () => "session-one", getBranch: () => branch,
+    sessionManager: { getSessionId: () => "session-one", getBranch: () => branch.slice(), get bodyRevision() { return bodyRevision; },
       getEntries: () => { throw new Error("Off-branch catalogue must not be read"); },
       getEntry: (id: string) => branch.find(entry => entry.id === id) } } as unknown as ExtensionContext;
   let binding: { pcId: string; sessionId: string; instanceId: string; generation: number; ctx: ExtensionContext } | null = { pcId: "fixture-pc", sessionId: "session-one", instanceId: "extension-one", generation: 1, ctx };
@@ -71,6 +72,7 @@ async function fixture() {
   }
   return { source, pointer, request, runtime, directory, root, nativeLink,
     get branch() { return branch; }, set branch(value: SessionEntry[]) { branch = value; },
+    set bodyRevision(value: number | undefined) { bodyRevision = value; },
     get room() { return room; }, set room(value: RegistryRoom | null) { room = value; },
     pauseDiscovery(pause: Promise<void>) {
       discoveryPause = pause;
@@ -102,8 +104,9 @@ describe("private managed canonical history source", () => {
     expect(before.binding?.nativeLink).toBe(f.room!.url!);
     expect(await f.request({ op: "binding" }, "x".repeat(43))).toBeNull();
   }, 120_000);
-  it("preserves cursors for appends but invalidates same-ID rewrites and branch switches", async () => {
+  it.each([["with", 0], ["without", undefined]] as const)("preserves cursors for appends but invalidates same-ID rewrites and branch switches, %s an announced revision", async (_name, revision) => {
     const f = await fixture();
+    f.bodyRevision = revision;
     const latest = await f.source.handle({ op: "branch" });
     f.branch = [...f.branch, { ...f.branch[249]!, id: "entry-250" }];
     expect((await f.source.handle({ op: "branch", before: latest.previous! })).ok).toBe(true);
@@ -112,6 +115,54 @@ describe("private managed canonical history source", () => {
     const current = await f.source.handle({ op: "branch" });
     f.branch = f.branch.slice(0, 90);
     expect((await f.source.handle({ op: "branch", before: current.previous! })).code).toBe("invalidated");
+  }, 120_000);
+  it("never reads a long history whole, reads its own page once, and notices an announced edit in place", async () => {
+    const f = await fixture();
+    const reads = new Map<string, number>();
+    const contents = new Map<string, string>();
+    f.branch = Array.from({ length: 400 }, (_, i) => {
+      const id = `entry-${i}`;
+      contents.set(id, i % 50 === 0 ? "x".repeat(200_000) : `body-${i}`);
+      // OMP keeps old contents on disk in the same way: reading the field loads it.
+      return { id, parentId: i ? `entry-${i - 1}` : null, timestamp: "2026-01-01T00:00:00.000Z", type: "custom_message", customType: "fixture", details: {},
+        get content() { reads.set(id, (reads.get(id) ?? 0) + 1); return contents.get(id)!; } };
+    }) as unknown as SessionEntry[];
+    const latest = await f.source.handle({ op: "branch" });
+    expect(latest.entries).toHaveLength(100);
+    expect([...reads.keys()].every(id => Number(id.slice(6)) >= 299)).toBe(true);
+    expect(reads.get("entry-350")).toBe(1);
+    const ref = latest.deferred!.find(body => body.bytes > 200_000)!.ref;
+    expect((await f.source.handle({ op: "branch" })).generation).toBe(latest.generation!);
+    expect(reads.get("entry-350")).toBe(1);
+    for (let offset: number | null = 0; offset !== null;) {
+      const part = await f.source.handle({ op: "body", entryId: ref, offset });
+      expect(part.ok).toBe(true); offset = part.next!;
+    }
+    // Once more for its parts, unless the memory was needed in between.
+    expect(reads.get("entry-300")! + reads.get("entry-350")!).toBeLessThan(6);
+    contents.set("entry-350", "short now"); f.bodyRevision = 1;
+    expect((await f.source.handle({ op: "body", entryId: ref, offset: 0 })).code).toBe("invalidated");
+    expect((await f.source.handle({ op: "branch", before: latest.previous! })).code).toBe("invalidated");
+    const edited = await f.source.handle({ op: "branch" });
+    expect(edited.generation).not.toBe(latest.generation!);
+    expect(JSON.stringify(edited.entries)).toContain("short now");
+  }, 120_000);
+  it("never mixes two texts in one body when OMP edits an entry without announcing it", async () => {
+    const f = await fixture();
+    const large = (i: number, letter: string) => ({ ...f.branch[i]!, content: letter.repeat(100_000) }) as SessionEntry & { content: string };
+    const first = large(0, "a"), second = large(1, "b");
+    f.branch = [first, second];
+    const page = await f.source.handle({ op: "branch" });
+    const [a, b] = page.deferred!.map(body => body.ref);
+    expect((await f.source.handle({ op: "body", entryId: a!, offset: 0 })).ok).toBe(true);
+    first.content = "c".repeat(100_000);
+    // The other body takes the place of the first one in memory.
+    expect((await f.source.handle({ op: "body", entryId: b!, offset: 0 })).ok).toBe(true);
+    expect((await f.source.handle({ op: "body", entryId: a!, offset: 32_768 })).code).toBe("invalidated");
+    // The next page announces the new text, so the reader gets out of it.
+    const again = await f.source.handle({ op: "branch" });
+    const body = await f.source.handle({ op: "body", entryId: again.deferred![0]!.ref, offset: 0 });
+    expect(body.text).toContain("ccc");
   }, 120_000);
   it("defers large originals, bounds JSON bytes and resumes at UTF8 boundaries; rewrites invalidate refs", async () => {
     const f = await fixture();
